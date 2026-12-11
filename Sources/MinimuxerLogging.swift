@@ -8,7 +8,7 @@
 
 import Foundation
 internal import MinimuxerCommon
-import DeviceGatewayAPI
+internal import DeviceGatewayAPI
 
 public enum MinimuxerLogging {
     private static let lock = NSLock()

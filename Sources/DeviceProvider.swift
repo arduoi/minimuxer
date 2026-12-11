@@ -7,7 +7,7 @@
 //
 
 import Foundation
-import DeviceGatewayAPI
+internal import DeviceGatewayAPI
 
 final class DeviceProvider: @unchecked Sendable {
     private let lock = NSLock()

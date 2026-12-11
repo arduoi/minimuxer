@@ -3,6 +3,29 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 IDEVICE="$ROOT/DeviceGateway/idevice-source"
+SIDESTORE_ROOT="$(cd "$ROOT/../.." && pwd)"
+TIMING_TOOL="$SIDESTORE_ROOT/scripts/ci/timed-stage.sh"
+BUILD_TARGET="macos-ci-check"
+
+case "${1:-}" in
+    "") ;;
+    --ios-device-only) BUILD_TARGET="ios-device-xcframework" ;;
+    *)
+        echo "Usage: $0 [--ios-device-only]" >&2
+        exit 2
+        ;;
+esac
+
+run_timed_stage() {
+    local name="$1"
+    shift
+    if [[ -f "$TIMING_TOOL" ]]; then
+        bash "$TIMING_TOOL" "$name" "$@"
+    else
+        "$@"
+    fi
+}
+
 git -C "$ROOT" submodule update --init --recursive DeviceGateway/idevice-source
 EXPECTED_REV="$(git -C "$ROOT" ls-files --stage -- DeviceGateway/idevice-source | awk '$1 == "160000" { print $2 }')"
 
@@ -24,11 +47,19 @@ if ! command -v just >/dev/null 2>&1; then
     exit 1
 fi
 
-echo "Building idevice source at $ACTUAL_REV"
-(
-    cd "$IDEVICE"
-    just macos-ci-check
-)
+echo "Building idevice source at $ACTUAL_REV with target $BUILD_TARGET"
+if [[ "$BUILD_TARGET" == "ios-device-xcframework" ]]; then
+    (
+        cd "$IDEVICE"
+        run_timed_stage "iDevice Rust iOS arm64 compile" just build-ffi-ios-device
+        run_timed_stage "iDevice iOS arm64 XCFramework assembly" just package-ios-device-xcframework
+    )
+else
+    (
+        cd "$IDEVICE"
+        run_timed_stage "iDevice full multi-platform validation and XCFramework build" just "$BUILD_TARGET"
+    )
+fi
 
 if [[ ! -d "$IDEVICE/swift/IDevice.xcframework" ]]; then
     echo "ERROR: source build did not produce swift/IDevice.xcframework" >&2

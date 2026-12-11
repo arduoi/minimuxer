@@ -7,7 +7,7 @@
 //
 
 import Foundation
-import DeviceGatewayAPI
+internal import DeviceGatewayAPI
 public import MinimuxerCommon
 
 public struct MinimuxerServiceError: Error, CustomStringConvertible {
