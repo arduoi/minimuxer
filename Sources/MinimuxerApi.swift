@@ -10,7 +10,7 @@ import Foundation
 import Combine
 import Network
 public import MinimuxerCommon
-public import DeviceGatewayAPI
+@_exported import DeviceGatewayAPI
 import IdeviceGateway
 import LibimobiledeviceGateway
 
