@@ -14,6 +14,7 @@
 ├── DeviceGateway/                   ← DeviceGateway package (libimobiledevice / idevice)
 │   ├── DeviceGatewayAPI.swift       ← Gateway protocol definitions
 │   ├── idevice/                     ← Idevice backend implementation
+│   ├── idevice-source/              ← Pinned Rust FFI source submodule
 │   └── libimobiledevice/            ← Libimobiledevice backend implementation
 └── Sources/                         ← Main Minimuxer package
     ├── MinimuxerApi.swift           ← Public API contracts & Minimuxer composition root
@@ -57,9 +58,13 @@
 
 ## Building
 
-`minimuxer` is integrated as a standard Swift Package (`Package.swift`).
+`minimuxer` is integrated as a standard Swift Package (`Package.swift`). The IDevice FFI source is pinned as the nested `DeviceGateway/idevice-source` git submodule, so the SOCKS5 transport and the gateway that consumes it stay on the same recorded revision. The XCFramework is generated from that exact checkout; it is neither downloaded from upstream nor committed as a temporary binary.
+
+On macOS with Xcode, the Rust Apple targets, `just`, and bindgen installed:
 
 ```bash
+git submodule update --init --recursive
+bash scripts/build-idevice-xcframework.sh
 swift build
 ```
 

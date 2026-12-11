@@ -40,7 +40,7 @@ let package = Package(
     targets: [
          .binaryTarget(
              name: "IDevice",
-             path: "IDevice.xcframework"
+             path: "idevice-source/swift/IDevice.xcframework"
          ),
 //        .binaryTarget(
 //            name: "IDevice",

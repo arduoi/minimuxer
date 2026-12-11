@@ -1,0 +1,4 @@
+[submodule "DeviceGateway/idevice-source"]
+	path = DeviceGateway/idevice-source
+	url = https://github.com/arduoi/idevice.git
+	branch = feature/tailscale-transport
