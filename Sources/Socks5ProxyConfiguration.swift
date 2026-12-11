@@ -1,0 +1,2 @@
+import DeviceGatewayAPI
+public typealias Socks5ProxyConfiguration = DeviceGatewayAPI.Socks5ProxyConfiguration
