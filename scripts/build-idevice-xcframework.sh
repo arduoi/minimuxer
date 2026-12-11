@@ -3,6 +3,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 IDEVICE="$ROOT/DeviceGateway/idevice-source"
+git -C "$ROOT" submodule update --init --recursive DeviceGateway/idevice-source
 EXPECTED_REV="$(git -C "$ROOT" ls-files --stage -- DeviceGateway/idevice-source | awk '$1 == "160000" { print $2 }')"
 
 if [[ -z "$EXPECTED_REV" ]]; then
