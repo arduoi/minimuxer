@@ -33,6 +33,7 @@ open class BaseDeviceGateway: @unchecked Sendable {
     }
 
     public package(set) var deviceEndpointIp: String? = nil
+    public package(set) var socks5ProxyConfiguration: Socks5ProxyConfiguration? = nil
     public package(set) var isInitialized: Bool = false
     private var protocolPorts: [PairingProtocol: UInt16] = [:]
 
@@ -77,6 +78,16 @@ open class BaseDeviceGateway: @unchecked Sendable {
         }
         deviceEndpointIp = ip
         invalidateConnection()
+    }
+
+    public func setSocks5Proxy(_ configuration: Socks5ProxyConfiguration?) {
+        guard socks5ProxyConfiguration != configuration else { return }
+        socks5ProxyConfiguration = configuration
+        invalidateConnection()
+    }
+
+    open func testDeviceConnection(ip: String, port: UInt16, timeoutMs: Int) -> Bool {
+        NetworkUtils.testTCP(ip: ip, port: port, timeoutMs: timeoutMs)
     }
 
     open func setLogging(_ enabled: Bool) {

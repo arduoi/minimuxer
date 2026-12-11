@@ -23,6 +23,21 @@ public struct PairedDeviceRecord: Sendable {
     }
 }
 
+/// Authenticated loopback SOCKS5 endpoint used by an injected app-scoped transport.
+public struct Socks5ProxyConfiguration: Sendable, Equatable {
+    public let address: String
+    public let port: UInt16
+    public let username: String
+    public let password: String
+
+    public init(address: String, port: UInt16, username: String, password: String) {
+        self.address = address
+        self.port = port
+        self.username = username
+        self.password = password
+    }
+}
+
 public protocol DeviceGatewayAPI: AnyObject, Sendable {
     var requiresUsbmuxd: Bool { get }
     var pairingFileType: PairingProtocol { get }
@@ -35,6 +50,8 @@ public protocol DeviceGatewayAPI: AnyObject, Sendable {
     func start(pairingFileContent: String, preferred: PairingProtocol?) async throws
     func stop() async throws
     func setDeviceEndpointIp(_ ip: String?)
+    func setSocks5Proxy(_ configuration: Socks5ProxyConfiguration?)
+    func testDeviceConnection(ip: String, port: UInt16, timeoutMs: Int) -> Bool
     func setLogging(_ enabled: Bool)
 
     func fetchUDID() async throws -> String

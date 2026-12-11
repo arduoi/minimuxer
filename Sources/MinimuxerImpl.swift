@@ -366,7 +366,7 @@ final internal class MinimuxerImpl: MinimuxerAPI {
     }
   
     func testDeviceConnection(ifaddr: String, timeout: Int) -> Bool {
-        return NetworkUtils.testTCP(ip: ifaddr, port: self.gateway.servicePort, timeoutMs: timeout)
+        return self.gateway.testDeviceConnection(ip: ifaddr, port: self.gateway.servicePort, timeoutMs: timeout)
     }
 
     private func ensureDDIMounted() async throws(MinimuxerError) {

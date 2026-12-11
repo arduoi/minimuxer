@@ -168,6 +168,7 @@ public protocol MinimuxerFacade: AnyObject, Sendable {
     var gateway: any DeviceGatewayAPI { get }
     @discardableResult
     func set(_ params: MinimuxerParams) -> any MinimuxerFacade
+    func setSocks5Proxy(_ configuration: Socks5ProxyConfiguration?)
 }
 
 public enum GatewayBackend: String, Sendable, CaseIterable {
@@ -197,6 +198,7 @@ public final class Minimuxer: MinimuxerFacade, @unchecked Sendable {
     private static var currentDeviceProbeTimeout: Int = MinimuxerConstants.defaultTCPProbeTimeoutMs
     private static var currentBackend: GatewayBackend = .idevice
     private static var currentRemotePairingPort: UInt16 = MinimuxerConstants.remotePairingPort
+    private static var currentSocks5Proxy: Socks5ProxyConfiguration?
     private static let lock = NSLock()
 
     private init(
@@ -222,6 +224,7 @@ public final class Minimuxer: MinimuxerFacade, @unchecked Sendable {
             Self.currentBackend = newBackend
             let newGateway = Self.makeGateway(for: newBackend)
             newGateway.setPort(Self.currentRemotePairingPort, for: .rppairing)
+            newGateway.setSocks5Proxy(Self.currentSocks5Proxy)
             self.deviceProvider.setGateway(newGateway)
         }
 
@@ -236,6 +239,14 @@ public final class Minimuxer: MinimuxerFacade, @unchecked Sendable {
         }
 
         return self
+    }
+
+    public func setSocks5Proxy(_ configuration: Socks5ProxyConfiguration?) {
+        Self.lock.lock()
+        defer { Self.lock.unlock() }
+        guard configuration != Self.currentSocks5Proxy else { return }
+        Self.currentSocks5Proxy = configuration
+        self.gateway.setSocks5Proxy(configuration)
     }
 
     private static func makeGateway(for backend: GatewayBackend) -> any DeviceGatewayAPI {
@@ -254,6 +265,7 @@ public final class Minimuxer: MinimuxerFacade, @unchecked Sendable {
     ) -> Minimuxer {
         let gateway = makeGateway(for: backend)
         gateway.setPort(remotePairingPort, for: .rppairing)
+        gateway.setSocks5Proxy(currentSocks5Proxy)
         let deviceProvider = DeviceProvider(gateway: gateway)
 
         let emproxy = EMProxyImpl()

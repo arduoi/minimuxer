@@ -239,6 +239,38 @@ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI, @uncheck
         }
     }
 
+    public override func testDeviceConnection(ip: String, port: UInt16, timeoutMs: Int) -> Bool {
+        guard let proxy = socks5ProxyConfiguration else {
+            return super.testDeviceConnection(ip: ip, port: port, timeoutMs: timeoutMs)
+        }
+        var error: UnsafeMutablePointer<IdeviceFfiError>?
+        do {
+            try withSockaddr(ip: ip, port: port) { sockaddrPtr, sockaddrLen in
+                proxy.address.withCString { proxyAddress in
+                    proxy.username.withCString { proxyUsername in
+                        proxy.password.withCString { proxyPassword in
+                            error = idevice_tcp_probe_via_socks5(
+                                sockaddrPtr,
+                                sockaddrLen,
+                                proxyAddress,
+                                proxy.port,
+                                proxyUsername,
+                                proxyPassword
+                            )
+                        }
+                    }
+                }
+            }
+        } catch {
+            debugLog("[IdeviceGateway] SOCKS5 connectivity probe failed: \(error.localizedDescription)")
+            return false
+        }
+        guard let error else { return true }
+        debugLog("[IdeviceGateway] SOCKS5 connectivity probe failed: \(getErrorMessage(from: error))")
+        safeFreeError(error)
+        return false
+    }
+
     private func ensureRPConnection() throws {
         debugLog("[IdeviceGateway] ensureRPConnection() started, adapter: \(String(describing: adapter)), handshake: \(String(describing: handshake))")
         if adapter != nil && handshake != nil {
@@ -263,17 +295,41 @@ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI, @uncheck
         verboseLog("[IdeviceGateway] ensureRPConnection() calling tunnel_create_rppairing_with_options with deviceEndpointIp: \(deviceEndpointIp):\(rpPort)")
         try hostname.withCString { hostPtr in
             try withSockaddr(ip: deviceEndpointIp, port: rpPort) { sockaddrPtr, sockaddrLen in
-                err = tunnel_create_rppairing_with_options(
-                    sockaddrPtr,
-                    sockaddrLen,
-                    hostPtr,
-                    pairingFile,
-                    false,
-                    nil,
-                    nil,
-                    &adapter,
-                    &handshake
-                )
+                if let proxy = socks5ProxyConfiguration {
+                    proxy.address.withCString { proxyAddress in
+                        proxy.username.withCString { proxyUsername in
+                            proxy.password.withCString { proxyPassword in
+                                err = tunnel_create_rppairing_with_socks5_options(
+                                    sockaddrPtr,
+                                    sockaddrLen,
+                                    hostPtr,
+                                    pairingFile,
+                                    false,
+                                    proxyAddress,
+                                    proxy.port,
+                                    proxyUsername,
+                                    proxyPassword,
+                                    nil,
+                                    nil,
+                                    &adapter,
+                                    &handshake
+                                )
+                            }
+                        }
+                    }
+                } else {
+                    err = tunnel_create_rppairing_with_options(
+                        sockaddrPtr,
+                        sockaddrLen,
+                        hostPtr,
+                        pairingFile,
+                        false,
+                        nil,
+                        nil,
+                        &adapter,
+                        &handshake
+                    )
+                }
             }
         }
 

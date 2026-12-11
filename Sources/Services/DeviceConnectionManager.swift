@@ -70,7 +70,7 @@ actor DeviceConnectionManager {
         }
         let currentProtocol = gateway.pairingFileType
         let currentPort = gateway.servicePort
-        var reachable = NetworkUtils.testTCP(ip: ip, port: currentPort, timeoutMs: deviceProbeTimeout)
+        var reachable = gateway.testDeviceConnection(ip: ip, port: currentPort, timeoutMs: deviceProbeTimeout)
 
         if !reachable, let resolver = connectionConfigCache?.resolveServicePort {
             let current = ServicePort(protocolType: currentProtocol, port: currentPort)
@@ -78,7 +78,7 @@ actor DeviceConnectionManager {
 
             if resolved.port != currentPort {
                 // retry probe after resolving new target port
-                let newPortReachable = NetworkUtils.testTCP(ip: ip, port: resolved.port, timeoutMs: deviceProbeTimeout)
+                let newPortReachable = gateway.testDeviceConnection(ip: ip, port: resolved.port, timeoutMs: deviceProbeTimeout)
                 if newPortReachable {
                     gateway.setPort(resolved.port, for: currentProtocol)
                     reachable = true
