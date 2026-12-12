@@ -75,29 +75,56 @@ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI, @uncheck
     private var pairingFile: OpaquePointer? = nil
     private var adapter: OpaquePointer? = nil
     private var handshake: OpaquePointer? = nil
+    private let ffiDispatcher = GatewayFFIDispatcher(label: "org.sidestore.IdeviceGateway.FFI")
 
     public override init() {
         try! super.init()
     }
 
     deinit {
-        cleanup()
+        // Every queued FFI operation retains self until it returns, so no request
+        // can still be using these handles when deinitialisation begins.
+        releaseConnectionHandles()
+        releasePairingFile()
     }
 
     public override func cleanup() {
-        debugLog("[IdeviceGateway] cleanup() called")
-        if let pairingFile = self.pairingFile {
-            verboseLog("[IdeviceGateway] cleanup() freeing pairingFile")
-            if pairingFileType == .rppairing {
-                rp_pairing_file_free(pairingFile)
-            } else {
-                idevice_pairing_file_free(pairingFile)
-            }
-            self.pairingFile = nil
+        ffiDispatcher.enqueue { [weak self] in
+            self?.cleanupOnFFIQueue()
         }
+    }
 
+    private func cleanupOnFFIQueue() {
+        debugLog("[IdeviceGateway] cleanup() called")
+        releaseConnectionHandles()
+        releasePairingFile()
         lastError = nil
         super.cleanup()
+    }
+
+    private func releasePairingFile() {
+        guard let pairingFile else { return }
+        self.pairingFile = nil
+        verboseLog("[IdeviceGateway] cleanup() freeing pairingFile")
+        if pairingFileType == .rppairing {
+            rp_pairing_file_free(pairingFile)
+        } else {
+            idevice_pairing_file_free(pairingFile)
+        }
+    }
+
+    private func releaseConnectionHandles() {
+        let oldHandshake = handshake
+        handshake = nil
+        let oldAdapter = adapter
+        adapter = nil
+
+        if let oldHandshake {
+            rsd_handshake_free(oldHandshake)
+        }
+        if let oldAdapter {
+            adapter_free(oldAdapter)
+        }
     }
 
     private func verifyInitialized() throws {
@@ -108,22 +135,18 @@ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI, @uncheck
     }
 
     public override func invalidateConnection() {
-        debugLog("[IdeviceGateway] invalidateConnection() called - clearing stale adapter and handshake")
-        if let handshake = handshake {
-            rsd_handshake_free(handshake)
-            self.handshake = nil
-        }
-        if let adapter = adapter {
-            adapter_free(adapter)
-            self.adapter = nil
+        debugLog("[IdeviceGateway] invalidateConnection() requested")
+        ffiDispatcher.enqueue { [weak self] in
+            self?.releaseConnectionHandles()
         }
     }
 
     public override func stop() async throws {
-        try await withFFIDispatch {
-            self.cleanup()
+        // Base stop only calls cleanup(); keep that cleanup on the same queue as
+        // every operation that may be using the Rust handles.
+        try await ffiDispatcher.perform {
+            self.cleanupOnFFIQueue()
         }
-        try await super.stop()
     }
 
     public override func setLogging(_ enabled: Bool) {
@@ -140,7 +163,7 @@ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI, @uncheck
 
     private func syncStart(pairingFileContent: String, preferred: PairingProtocol?) throws {
         debugLog("[IdeviceGateway] start() called, pairingFileContent length: \(pairingFileContent.count)")
-        cleanup()
+        cleanupOnFFIQueue()
         
         #if DEBUG
         setLogging(true)
@@ -406,7 +429,9 @@ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI, @uncheck
             debugLog("[IdeviceGateway] performWithService(\(serviceName)) connect failed with code: \(code), subCode: \(subCode), message: \(msg)")
             idevice_error_free(firstErr)
             
-            invalidateConnection()
+            // The failed connect call has returned; replace its stale handles
+            // on this queue before retrying with a fresh RSD connection.
+            releaseConnectionHandles()
             
             // Retry once with a fresh connection tunnel
             debugLog("[IdeviceGateway] performWithService(\(serviceName)) retrying with fresh connection...")
@@ -433,7 +458,7 @@ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI, @uncheck
                 }
                 debugLog("[IdeviceGateway] performWithService(\(serviceName)) retry connect failed with code: \(code), subCode: \(subCode), message: \(retryMsg)")
                 defer { idevice_error_free(secondErr) }
-                invalidateConnection()
+                releaseConnectionHandles()
                 
                 if isPairingError(secondErr) {
                     let reason = "Service connection failed, error: (\(retryMsg.isEmpty ? "Unknown FFI error" : retryMsg))"
@@ -2350,85 +2375,85 @@ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI, @uncheck
 // Async FFI Dispatcher Extensions
 extension IdeviceGateway {
     public func start(pairingFileContent: String, preferred: PairingProtocol?) async throws {
-        try await withFFIDispatch {
+        try await ffiDispatcher.perform {
             try self.syncStart(pairingFileContent: pairingFileContent, preferred: preferred)
         }
     }
 
     public func fetchUDID() async throws -> String {
-        try await withFFIDispatch {
+        try await ffiDispatcher.perform {
             try self.syncFetchUDID()
         }
     }
 
     public func getLockdownValue(key: String) async throws -> String {
-        try await withFFIDispatch {
+        try await ffiDispatcher.perform {
             try self.syncGetLockdownValue(key: key)
         }
     }
 
     public func installProvisioningProfile(profile: Data) async throws {
-        try await withFFIDispatch {
+        try await ffiDispatcher.perform {
             try self.syncInstallProvisioningProfile(profile: profile)
         }
     }
 
     public func removeProvisioningProfile(id: String) async throws {
-        try await withFFIDispatch {
+        try await ffiDispatcher.perform {
             try self.syncRemoveProvisioningProfile(id: id)
         }
     }
 
     public func removeApp(bundleId: String) async throws {
-        try await withFFIDispatch {
+        try await ffiDispatcher.perform {
             try self.syncRemoveApp(bundleId: bundleId)
         }
     }
 
     public func sendIpaAfc(bundleId: String, ipaBytes: Data) async throws {
-        try await withFFIDispatch {
+        try await ffiDispatcher.perform {
             try self.syncsendIpaAfc(bundleId: bundleId, ipaBytes: ipaBytes)
         }
     }
 
     public func sendAppBundleAfc(bundleId: String, appURL: URL) async throws {
-        try await withFFIDispatch {
+        try await ffiDispatcher.perform {
             try self.syncsendAppBundleAfc(bundleId: bundleId, appURL: appURL)
         }
     }
 
     public func installIpa(bundleId: String) async throws {
-        try await withFFIDispatch {
+        try await ffiDispatcher.perform {
             try self.syncInstallIpa(bundleId: bundleId)
         }
     }
 
     public func installAppBundle(bundleId: String, appName: String) async throws {
-        try await withFFIDispatch {
+        try await ffiDispatcher.perform {
             try self.syncInstallAppBundle(bundleId: bundleId, appName: appName)
         }
     }
 
     public func debugApp(appId: String) async throws {
-        try await withFFIDispatch {
+        try await ffiDispatcher.perform {
             try self.syncDebugApp(appId: appId)
         }
     }
 
     public func debugProcess(pid: UInt32) async throws {
-        try await withFFIDispatch {
+        try await ffiDispatcher.perform {
             try self.syncDebugProcess(pid: pid)
         }
     }
 
     public func dumpProfiles(docsPath: String) async throws -> String {
-        try await withFFIDispatch {
+        try await ffiDispatcher.perform {
             try self.syncDumpProfiles(docsPath: docsPath)
         }
     }
 
     public func performHeartbeat(interval: UInt64) async throws -> UInt64 {
-        try await withFFIDispatch {
+        try await ffiDispatcher.perform {
             var newInterval: UInt64 = 0
             try self.syncPerformHeartbeat(interval: interval, newInterval: &newInterval)
             return newInterval > 0 ? newInterval : 1000
@@ -2436,19 +2461,19 @@ extension IdeviceGateway {
     }
 
     public func mountPersonalizedDdi(image: Data, trustcache: Data, manifest: Data) async throws {
-        try await withFFIDispatch {
+        try await ffiDispatcher.perform {
             try self.syncMountPersonalizedDdi(image: image, trustcache: trustcache, manifest: manifest)
         }
     }
 
     public func isDDIMounted() async throws -> Bool {
-        try await withFFIDispatch {
+        try await ffiDispatcher.perform {
             try self.syncIsDDIMounted()
         }
     }
 
     public func mountDeveloperImage(image: Data, signature: Data) async throws {
-        try await withFFIDispatch {
+        try await ffiDispatcher.perform {
             try self.syncMountDeveloperImage(image: image, signature: signature)
         }
     }
@@ -2461,7 +2486,7 @@ extension IdeviceGateway {
         onReady: @escaping @Sendable (String, UInt16, [String: String]) -> Void,
         onPin: @escaping @Sendable (String) -> Void
     ) async throws -> PairedDeviceRecord {
-        try await withFFIDispatch {
+        try await ffiDispatcher.perform {
             try self.syncStartWirelessPair(
                 hostName: hostName,
                 hostModel: hostModel,
@@ -2482,7 +2507,7 @@ extension IdeviceGateway {
         resolveFileName: (@Sendable (String, String) -> String)?,
         onRequestPin: @escaping @Sendable (@escaping @Sendable (String) -> Void) -> Void
     ) async throws -> PairedDeviceRecord {
-        try await withFFIDispatch {
+        try await ffiDispatcher.perform {
             try self.syncTriggerWirelessPair(
                 targetIp: targetIp,
                 targetPort: targetPort,
@@ -2496,25 +2521,25 @@ extension IdeviceGateway {
     }
 
     public func afcListDirectory(bundleId: String, path: String) async throws -> [String] {
-        try await withFFIDispatch {
+        try await ffiDispatcher.perform {
             try self.syncAfcListDirectory(bundleId: bundleId, path: path)
         }
     }
 
     public func afcReadFile(bundleId: String, path: String) async throws -> Data {
-        try await withFFIDispatch {
+        try await ffiDispatcher.perform {
             try self.syncAfcReadFile(bundleId: bundleId, path: path)
         }
     }
 
     public func afcGetFileInfo(bundleId: String, path: String) async throws -> (isDirectory: Bool, fileSize: Int64) {
-        try await withFFIDispatch {
+        try await ffiDispatcher.perform {
             try self.syncAfcGetFileInfo(bundleId: bundleId, path: path)
         }
     }
 
     public func wipeContainer(identifier: String) async throws {
-        try await withFFIDispatch {
+        try await ffiDispatcher.perform {
             try self.syncWipeContainer(identifier: identifier)
         }
     }

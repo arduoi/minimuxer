@@ -71,7 +71,8 @@ let package = Package(
                 "BaseDeviceGateway.swift",
                 "DeviceGatewayAPI.swift",
                 "DeviceGatewayError.swift",
-                "DeviceGatewayLogging.swift"
+                "DeviceGatewayLogging.swift",
+                "GatewayFFIDispatcher.swift"
             ]
         ),
 
@@ -97,6 +98,11 @@ let package = Package(
                 .product(name: "RPPairing", package: "RemotePairingKit")
             ],
             path: "libimobiledevice"
+        ),
+        .testTarget(
+            name: "DeviceGatewayAPITests",
+            dependencies: ["DeviceGatewayAPI"],
+            path: "Tests"
         )
     ],
     
