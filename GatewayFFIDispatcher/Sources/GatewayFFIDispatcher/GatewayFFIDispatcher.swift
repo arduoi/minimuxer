@@ -34,6 +34,28 @@ public final class GatewayFFIDispatcher: @unchecked Sendable {
     }
 }
 
+/// Identifies the exact configuration that produced a cached device tunnel.
+/// Pairing material is deliberately not stored here; its generation changes
+/// whenever the gateway loads or clears a pairing file.
+public struct GatewayTunnelIdentity: Equatable, Sendable {
+    public let endpointIP: String
+    public let remotePairingPort: UInt16
+    public let connectionConfigurationGeneration: UInt64
+    public let pairingConfigurationGeneration: UInt64
+
+    public init(
+        endpointIP: String,
+        remotePairingPort: UInt16,
+        connectionConfigurationGeneration: UInt64,
+        pairingConfigurationGeneration: UInt64
+    ) {
+        self.endpointIP = endpointIP
+        self.remotePairingPort = remotePairingPort
+        self.connectionConfigurationGeneration = connectionConfigurationGeneration
+        self.pairingConfigurationGeneration = pairingConfigurationGeneration
+    }
+}
+
 private enum GatewayFFIDispatcherError: Error, Sendable {
     case reentrantOperation
 }

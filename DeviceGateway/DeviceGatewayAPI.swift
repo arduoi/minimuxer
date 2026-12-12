@@ -38,6 +38,15 @@ public struct Socks5ProxyConfiguration: Sendable, Equatable {
     }
 }
 
+/// Result of a fresh RSD request made only through the already-cached
+/// Remote Pairing CDTunnel. `stale` means a matching cached tunnel existed,
+/// but the live request failed and its handles have been released.
+public enum RetainedRPPairingTunnelProbeResult: Sendable, Equatable {
+    case notAvailable
+    case alive
+    case stale
+}
+
 public protocol DeviceGatewayAPI: AnyObject, Sendable {
     var requiresUsbmuxd: Bool { get }
     var pairingFileType: PairingProtocol { get }
@@ -52,6 +61,8 @@ public protocol DeviceGatewayAPI: AnyObject, Sendable {
     func setDeviceEndpointIp(_ ip: String?)
     func setSocks5Proxy(_ configuration: Socks5ProxyConfiguration?)
     func testDeviceConnection(ip: String, port: UInt16, timeoutMs: Int) -> Bool
+    func hasRetainedRPPairingTunnel(endpointIP: String, remotePairingPort: UInt16) async -> Bool
+    func probeRetainedRPPairingTunnel(endpointIP: String, remotePairingPort: UInt16) async -> RetainedRPPairingTunnelProbeResult
     func setLogging(_ enabled: Bool)
 
     func fetchUDID() async throws -> String
@@ -108,5 +119,16 @@ public extension DeviceGatewayAPI {
     // Active service port for the currently loaded pairing file mode
     var servicePort: UInt16 {
         getPort(for: pairingFileType)
+    }
+
+    /// Gate cellular handoff to gateways which can prove the exact cached
+    /// Remote Pairing session; other backends retain their existing behaviour.
+    func hasRetainedRPPairingTunnel(endpointIP: String, remotePairingPort: UInt16) async -> Bool {
+        false
+    }
+
+    /// The default backend has no retained Remote Pairing tunnel to probe.
+    func probeRetainedRPPairingTunnel(endpointIP: String, remotePairingPort: UInt16) async -> RetainedRPPairingTunnelProbeResult {
+        .notAvailable
     }
 }

@@ -114,19 +114,22 @@ final internal class MinimuxerImpl: MinimuxerAPI {
             return .failure(.notStarted("Minimuxer has not been started"))
         }
 
-        // check connection status first
-        if withNetworkCheck && !(
-            self.network.isWifiSatisfied   /* ||
-            self.network.isWiredSatisfied     ||
-            self.network.isUsbSatisfied       ||
-            self.network.isBridgeSatisfied */
-        ){
+        // A direct cellular check is allowed only for the existing embedded-
+        // Tailscale Remote Pairing transport. Other modes retain the Wi-Fi gate.
+        let connectionMode = await getConnectionMode()
+        let embeddedTailscaleTransport = await self.connectionManager.isEmbeddedTailscaleTransportEnabled()
+        let canUseCellularTransport = CellularHandoffPolicy.canProbeRetainedTunnel(
+            isCellularPath: self.network.isCellularSatisfied,
+            isEmbeddedTailscaleTransport: embeddedTailscaleTransport,
+            connectionMode: connectionMode,
+            pairingType: self.gateway.pairingFileType
+        )
+        if withNetworkCheck && !self.network.isWifiSatisfied && !canUseCellularTransport {
             debugLog("[minimuxer] minimuxer not ready: no network connection")
             return .failure(.noConnection("No wifi interface satisfied"))
         }
 
         // check connection mode
-        let connectionMode = await getConnectionMode()
         let net = self.network
 
         switch connectionMode {
@@ -177,31 +180,57 @@ final internal class MinimuxerImpl: MinimuxerAPI {
         }
         
         let peerReachable = testDeviceConnection(ifaddr: deviceIp)
+        var retainedTunnelVerified = false
         if !peerReachable {
-            switch connectionMode {
-                case .localVPN:
-                    debugLog("[minimuxer] minimuxer not ready: failed to connect to tunnel peer IP")
-                    return .failure(.invalidVPN("VPN tunnel iface is up and tunnel peer IP \(deviceIp) is known, but TCP port poll failed — device may be unreachable on this interface"))
-                case .remoteServer:
-                    debugLog("[minimuxer] minimuxer not ready: failed to connect to remote endpoint IP \(deviceIp)")
-                    return .failure(.notReachable("Remote endpoint \(deviceIp) is configured, but TCP port poll failed — target device is unreachable"))
-                case .notConfigured:
-                    return .failure(connectionNotConfiguredError())
+            let canProbeRetainedTunnel = CellularHandoffPolicy.canProbeRetainedTunnel(
+                isCellularPath: self.network.isCellularSatisfied,
+                isEmbeddedTailscaleTransport: embeddedTailscaleTransport,
+                connectionMode: connectionMode,
+                pairingType: pairingType
+            )
+            guard canProbeRetainedTunnel else {
+                switch connectionMode {
+                    case .localVPN:
+                        debugLog("[minimuxer] minimuxer not ready: failed to connect to tunnel peer IP")
+                        return .failure(.invalidVPN("VPN tunnel iface is up and tunnel peer IP \(deviceIp) is known, but TCP port poll failed — device may be unreachable on this interface"))
+                    case .remoteServer:
+                        debugLog("[minimuxer] minimuxer not ready: failed to connect to remote endpoint IP \(deviceIp)")
+                        return .failure(.notReachable("Remote endpoint \(deviceIp) is configured, but TCP port poll failed — target device is unreachable"))
+                    case .notConfigured:
+                        return .failure(connectionNotConfiguredError())
+                }
+            }
+
+            let probeResult = await self.gateway.probeRetainedRPPairingTunnel(
+                endpointIP: deviceIp,
+                remotePairingPort: self.gateway.servicePort
+            )
+            switch CellularHandoffPolicy.action(probeResult) {
+            case .reuse:
+                // This is a fresh GetValue request over the existing adapter;
+                // do not call fetchUDID(), whose normal path may reconnect.
+                retainedTunnelVerified = true
+            case .recover:
+                // The exact cached tunnel failed its live RSD request and its
+                // handles were released on the FFI queue. Try ordinary recovery.
+                debugLog("[minimuxer] retained CDTunnel failed its live RSD probe; attempting normal verified recovery")
+            case .reject:
+                // Absence or an identity mismatch is not permission to create a
+                // new tunnel over cellular. That remains a cold-start failure.
+                debugLog("[minimuxer] no matching retained CDTunnel is available for cellular readiness")
+                return .failure(.notReachable("No matching Remote Pairing session is retained for cellular readiness"))
             }
         }
 
-        let deviceUDID: String
-        do {
-            deviceUDID = try await fetchUDID()
-        } catch {
-            return .failure(error)
+        if !retainedTunnelVerified {
+            do {
+                _ = try await fetchUDID()
+            } catch {
+                return .failure(error)
+            }
         }
 
-        verboseLog(
-            "minimuxer status (.\(activeProtocol)): " +
-            "deviceUDID=\(deviceUDID) " +
-            "started=\(self.proxyServer.isListening) "
-        )
+        verboseLog("minimuxer status (.\(activeProtocol)): device identity verified via \(retainedTunnelVerified ? "retained CDTunnel RSD" : "live gateway request") started=\(self.proxyServer.isListening)")
 
         if self.gateway.requiresUsbmuxd && !self.proxyServer.isListening {
             return .failure(.muxerNotListening("Usbmuxd fake server is not listening"))

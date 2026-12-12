@@ -3,6 +3,61 @@ import XCTest
 @testable import GatewayFFIDispatcher
 
 final class GatewayFFIDispatcherTests: XCTestCase {
+    func testTunnelIdentityRequiresSameEndpointAndPairingConfiguration() {
+        let established = GatewayTunnelIdentity(
+            endpointIP: "100.64.0.12",
+            remotePairingPort: 49152,
+            connectionConfigurationGeneration: 7,
+            pairingConfigurationGeneration: 3
+        )
+
+        XCTAssertEqual(
+            established,
+            GatewayTunnelIdentity(
+                endpointIP: "100.64.0.12",
+                remotePairingPort: 49152,
+                connectionConfigurationGeneration: 7,
+                pairingConfigurationGeneration: 3
+            )
+        )
+        XCTAssertNotEqual(
+            established,
+            GatewayTunnelIdentity(
+                endpointIP: "100.64.0.13",
+                remotePairingPort: 49152,
+                connectionConfigurationGeneration: 7,
+                pairingConfigurationGeneration: 3
+            )
+        )
+        XCTAssertNotEqual(
+            established,
+            GatewayTunnelIdentity(
+                endpointIP: "100.64.0.12",
+                remotePairingPort: 49153,
+                connectionConfigurationGeneration: 7,
+                pairingConfigurationGeneration: 3
+            )
+        )
+        XCTAssertNotEqual(
+            established,
+            GatewayTunnelIdentity(
+                endpointIP: "100.64.0.12",
+                remotePairingPort: 49152,
+                connectionConfigurationGeneration: 8,
+                pairingConfigurationGeneration: 3
+            )
+        )
+        XCTAssertNotEqual(
+            established,
+            GatewayTunnelIdentity(
+                endpointIP: "100.64.0.12",
+                remotePairingPort: 49152,
+                connectionConfigurationGeneration: 7,
+                pairingConfigurationGeneration: 4
+            )
+        )
+    }
+
     func testEndpointInvalidationWaitsForInFlightRSDRequest() async throws {
         let dispatcher = GatewayFFIDispatcher(label: "GatewayFFIDispatcherTests.RSD")
         let requestStarted = DispatchSemaphore(value: 0)

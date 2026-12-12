@@ -53,6 +53,7 @@ public struct ConnectionConfigBinding: Sendable {
     public let getConnectionMode: @Sendable () -> DeviceConnectionMode
     public let getOverrideTunnelPeerIp: @Sendable () -> String
     public let getRemoteServerIp: @Sendable () -> String
+    public let isEmbeddedTailscaleTransport: @Sendable () -> Bool
     public let resolveServicePort: (@Sendable (ServicePort) async -> ServicePort)?
 
     public init(
@@ -66,6 +67,7 @@ public struct ConnectionConfigBinding: Sendable {
         getOverrideTunnelPeerIp: @escaping @Sendable () -> String,
         setOverrideTunnelPeerReachable: @escaping @Sendable (Bool) -> Void,
         getConnectionMode: @escaping @Sendable () -> DeviceConnectionMode,
+        isEmbeddedTailscaleTransport: @escaping @Sendable () -> Bool = { false },
         resolveServicePort: (@Sendable (ServicePort) async -> ServicePort)? = { servicePort in
             ServicePort(protocolType: servicePort.protocolType, port: servicePort.protocolType.defaultPort)
         }
@@ -80,6 +82,7 @@ public struct ConnectionConfigBinding: Sendable {
         self.getOverrideTunnelPeerIp = getOverrideTunnelPeerIp
         self.setOverrideTunnelPeerReachable = setOverrideTunnelPeerReachable
         self.getConnectionMode = getConnectionMode
+        self.isEmbeddedTailscaleTransport = isEmbeddedTailscaleTransport
         self.resolveServicePort = resolveServicePort
     }
 }

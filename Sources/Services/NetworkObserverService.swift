@@ -72,7 +72,7 @@ final internal class NetworkObserverService: NetworkObserverAPI, @unchecked Send
         let task = Task.detached { [weak self] in
             for await path in paths {
                 verboseLog("[minimuxer] [net] path changed, status: \(path.status)")
-                await self?.handleNetworkChange()
+                await self?.handleNetworkChange(path)
             }
         }
         await state.with { $0.observationTask = task }
@@ -80,18 +80,22 @@ final internal class NetworkObserverService: NetworkObserverAPI, @unchecked Send
         return true
     }
     
-    private func handleNetworkChange() async {
-        await refreshEndpoint()
+    private func handleNetworkChange(_ path: NWPath) async {
+        await refreshEndpoint(path: path)
         
         // Always re-evaluate and publish network change events as is
         debugLog("[minimuxer] [net] dispatching status update to subscribers")
         await onNetworkChanged?()
     }
     
-    func refreshEndpoint() async {
+    func refreshEndpoint(path: NWPath? = nil) async {
         let manager = self.connectionManager
         verboseLog("[minimuxer] [net] refreshing interfaces list and peers")
-        let ifacesChanged = await manager.refresh()
+        let currentPath = path ?? monitor.currentPath
+        let isCellularPath = currentPath.status == .satisfied
+            && currentPath.usesInterfaceType(.cellular)
+            && !currentPath.usesInterfaceType(.wifi)
+        let ifacesChanged = await manager.refresh(isCellularPath: isCellularPath)
         
         guard ifacesChanged else {
             return
@@ -152,6 +156,13 @@ final internal class NetworkObserverService: NetworkObserverAPI, @unchecked Send
                     if isReachable {
                         await self.endpoint.update(remoteIp)
                         self.proxyServer.notifyDeviceAttached(tunnelPeerIp: remoteIp)
+                    } else if await manager.shouldPreserveRemoteEndpointForCellularHandoff() {
+                        // Keep the exact, already-configured endpoint only while its
+                        // matching CDTunnel is cached. isReady() performs the live RSD
+                        // request; explicit endpoint/config changes still invalidate.
+                        await self.endpoint.update(remoteIp)
+                        self.proxyServer.notifyDeviceAttached(tunnelPeerIp: remoteIp)
+                        debugLog("[minimuxer] [net] kept the same endpoint for a cached cellular CDTunnel handoff")
                     } else {
                         await self.endpoint.clear()
                         self.proxyServer.notifyDeviceDetached()
@@ -186,6 +197,13 @@ final internal class NetworkObserverService: NetworkObserverAPI, @unchecked Send
     var isWifiSatisfied: Bool {
         let path = monitor.currentPath
         return path.status == .satisfied && path.usesInterfaceType(.wifi)
+    }
+
+    var isCellularSatisfied: Bool {
+        let path = monitor.currentPath
+        return path.status == .satisfied
+            && path.usesInterfaceType(.cellular)
+            && !path.usesInterfaceType(.wifi)
     }
     
     var isWiredSatisfied: Bool {

@@ -48,7 +48,11 @@ let package = Package(
         ),
         .testTarget(
             name: "MinimuxerTests",
-            dependencies: ["Minimuxer"],
+            dependencies: [
+                "Minimuxer",
+                .product(name: "MinimuxerCommon", package: "Common"),
+                .product(name: "DeviceGatewayAPI", package: "DeviceGateway")
+            ],
             path: "Tests"
         )
     ],

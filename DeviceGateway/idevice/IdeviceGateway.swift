@@ -77,6 +77,13 @@ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI, @uncheck
     private var adapter: OpaquePointer? = nil
     private var handshake: OpaquePointer? = nil
     private let ffiDispatcher = GatewayFFIDispatcher(label: "org.sidestore.IdeviceGateway.FFI")
+    private let connectionConfigurationLock = NSLock()
+    private var cachedConnectionConfigurationGeneration: UInt64 = 0
+    private var pairingConfigurationGeneration: UInt64 = 0
+    private var cachedTunnelIdentity: GatewayTunnelIdentity?
+    private var nextTunnelSessionID: UInt64 = 0
+    private var activeTunnelSessionID: UInt64?
+    private var cellularHandoffSessionID: UInt64?
 
     public override init() {
         try! super.init()
@@ -97,6 +104,7 @@ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI, @uncheck
 
     private func cleanupOnFFIQueue() {
         debugLog("[IdeviceGateway] cleanup() called")
+        pairingConfigurationGeneration &+= 1
         releaseConnectionHandles()
         releasePairingFile()
         lastError = nil
@@ -119,6 +127,9 @@ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI, @uncheck
         handshake = nil
         let oldAdapter = adapter
         adapter = nil
+        cachedTunnelIdentity = nil
+        activeTunnelSessionID = nil
+        cellularHandoffSessionID = nil
 
         if let oldHandshake {
             rsd_handshake_free(oldHandshake)
@@ -137,8 +148,134 @@ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI, @uncheck
 
     public override func invalidateConnection() {
         debugLog("[IdeviceGateway] invalidateConnection() requested")
+        connectionConfigurationLock.withLock {
+            cachedConnectionConfigurationGeneration &+= 1
+        }
         ffiDispatcher.enqueue { [weak self] in
             self?.releaseConnectionHandles()
+        }
+    }
+
+    private func currentConnectionConfigurationGeneration() -> UInt64 {
+        connectionConfigurationLock.withLock { cachedConnectionConfigurationGeneration }
+    }
+
+    private func cachedTunnelIdentityMatches(endpointIP: String, remotePairingPort: UInt16) -> Bool {
+        guard pairingFileType == .rppairing,
+              let cachedTunnelIdentity,
+              activeTunnelSessionID != nil,
+              adapter != nil,
+              handshake != nil,
+              deviceEndpointIp == endpointIP,
+              getPort(for: .rppairing) == remotePairingPort else {
+            return false
+        }
+        return cachedTunnelIdentity == GatewayTunnelIdentity(
+            endpointIP: endpointIP,
+            remotePairingPort: remotePairingPort,
+            connectionConfigurationGeneration: currentConnectionConfigurationGeneration(),
+            pairingConfigurationGeneration: pairingConfigurationGeneration
+        )
+    }
+
+    private func syncHasRetainedRPPairingTunnel(endpointIP: String, remotePairingPort: UInt16) -> Bool {
+        cachedTunnelIdentityMatches(endpointIP: endpointIP, remotePairingPort: remotePairingPort)
+    }
+
+    /// Performs a fresh Lockdown/RSD request directly over the cached adapter.
+    /// This deliberately does not call `ensureRPConnection()` or retry with a
+    /// new Remote Pairing/TLS-PSK session.
+    private func syncGetLockdownValueOnCurrentTunnel(key: String) throws -> String {
+        try verifyInitialized()
+        guard pairingFileType == .rppairing,
+              let adapter,
+              let handshake else {
+            throw IdeviceGatewayError(.noConnection, reason: "No cached Remote Pairing tunnel")
+        }
+
+        var client: OpaquePointer?
+        if let error = lockdownd_connect_rsd(adapter, handshake, &client) {
+            let code = error.pointee.code
+            safeFreeError(error)
+            throw IdeviceGatewayError(.serviceError, reason: "Cached RSD service connect failed (code \(code))")
+        }
+        guard let client else {
+            throw IdeviceGatewayError(.noConnection, reason: "Cached RSD service client was nil")
+        }
+        defer { lockdownd_client_free(client) }
+
+        var value: plist_t?
+        if let error = lockdownd_get_value(client, key, nil, &value) {
+            let code = error.pointee.code
+            safeFreeError(error)
+            throw IdeviceGatewayError(.serviceError, reason: "Cached RSD request failed (code \(code))")
+        }
+        guard let value else {
+            throw IdeviceGatewayError(.serviceError, reason: "Cached RSD request returned no value")
+        }
+        defer { safeFreePlist(value) }
+        guard let result = getRustPlistString(value) else {
+            throw IdeviceGatewayError(.serviceError, reason: "Cached RSD value was not a string")
+        }
+        return result
+    }
+
+    private func syncProbeRetainedRPPairingTunnel(
+        endpointIP: String,
+        remotePairingPort: UInt16
+    ) -> RetainedRPPairingTunnelProbeResult {
+        guard syncHasRetainedRPPairingTunnel(endpointIP: endpointIP, remotePairingPort: remotePairingPort),
+              let sessionID = activeTunnelSessionID,
+              let identity = cachedTunnelIdentity else {
+            return .notAvailable
+        }
+
+        do {
+            let uniqueDeviceID = try syncGetLockdownValueOnCurrentTunnel(key: "UniqueDeviceID")
+            guard !uniqueDeviceID.isEmpty else {
+                throw IdeviceGatewayError(.serviceError, reason: "Cached RSD returned an empty device identity")
+            }
+            guard cachedTunnelIdentity == identity,
+                  cachedTunnelIdentityMatches(endpointIP: endpointIP, remotePairingPort: remotePairingPort) else {
+                debugLog("[IdeviceGateway] retained RSD probe discarded after connection configuration changed")
+                return .notAvailable
+            }
+            cellularHandoffSessionID = sessionID
+            debugLog("[IdeviceGateway] fresh RSD probe succeeded through retained CDTunnel (session=\(sessionID))")
+            return .alive
+        } catch {
+            guard cachedTunnelIdentity == identity,
+                  currentConnectionConfigurationGeneration() == identity.connectionConfigurationGeneration,
+                  pairingConfigurationGeneration == identity.pairingConfigurationGeneration else {
+                return .notAvailable
+            }
+            debugLog("[IdeviceGateway] fresh RSD probe failed through retained CDTunnel (session=\(sessionID)); releasing stale handles")
+            releaseConnectionHandles()
+            return .stale
+        }
+    }
+
+    public func hasRetainedRPPairingTunnel(endpointIP: String, remotePairingPort: UInt16) async -> Bool {
+        do {
+            return try await ffiDispatcher.perform {
+                self.syncHasRetainedRPPairingTunnel(endpointIP: endpointIP, remotePairingPort: remotePairingPort)
+            }
+        } catch {
+            return false
+        }
+    }
+
+    public func probeRetainedRPPairingTunnel(
+        endpointIP: String,
+        remotePairingPort: UInt16
+    ) async -> RetainedRPPairingTunnelProbeResult {
+        do {
+            return try await ffiDispatcher.perform {
+                self.syncProbeRetainedRPPairingTunnel(endpointIP: endpointIP, remotePairingPort: remotePairingPort)
+            }
+        } catch {
+            debugLog("[IdeviceGateway] retained RSD probe could not be dispatched")
+            return .notAvailable
         }
     }
 
@@ -297,9 +434,17 @@ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI, @uncheck
 
     private func ensureRPConnection() throws {
         debugLog("[IdeviceGateway] ensureRPConnection() started, adapter: \(String(describing: adapter)), handshake: \(String(describing: handshake))")
-        if adapter != nil && handshake != nil {
-            verboseLog("[IdeviceGateway] ensureRPConnection() using existing connection")
-            return
+        if adapter != nil || handshake != nil {
+            if adapter != nil, handshake != nil,
+               let deviceEndpointIp,
+               cachedTunnelIdentityMatches(endpointIP: deviceEndpointIp, remotePairingPort: getPort(for: .rppairing)),
+               let activeTunnelSessionID {
+                let retained = cellularHandoffSessionID == activeTunnelSessionID
+                debugLog("[IdeviceGateway] reusing CDTunnel (session=\(activeTunnelSessionID), retained_after_cellular_handoff=\(retained))")
+                return
+            }
+            debugLog("[IdeviceGateway] cached CDTunnel identity no longer matches; releasing handles before reconnect")
+            releaseConnectionHandles()
         }
 
         guard let pairingFile = pairingFile else {
@@ -316,7 +461,10 @@ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI, @uncheck
         var err: UnsafeMutablePointer<IdeviceFfiError>? = nil
 
         let rpPort = getPort(for: .rppairing)
+        let configurationGeneration = currentConnectionConfigurationGeneration()
+        let currentPairingGeneration = pairingConfigurationGeneration
         verboseLog("[IdeviceGateway] ensureRPConnection() calling tunnel_create_rppairing_with_options with deviceEndpointIp: \(deviceEndpointIp):\(rpPort)")
+        debugLog("[IdeviceGateway] establishing new Remote Pairing and TLS-PSK/CDTunnel session")
         try hostname.withCString { hostPtr in
             try withSockaddr(ip: deviceEndpointIp, port: rpPort) { sockaddrPtr, sockaddrLen in
                 if let proxy = socks5ProxyConfiguration {
@@ -367,6 +515,7 @@ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI, @uncheck
             }
             debugLog("[IdeviceGateway] ensureRPConnection() tunnel_create_rppairing failed with code: \(code), subCode: \(subCode), message: \(msg)")
             defer { idevice_error_free(err) }
+            releaseConnectionHandles()
             
             if isPairingError(err) {
                 let reason = "Handshake failed: \(msg.isEmpty ? "Unknown FFI error" : msg)"
@@ -380,6 +529,26 @@ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI, @uncheck
             }
         }
         debugLog("[IdeviceGateway] ensureRPConnection() tunnel_create_rppairing succeeded, adapter: \(String(describing: adapter)), handshake: \(String(describing: handshake))")
+        guard let adapter,
+              let handshake,
+              currentConnectionConfigurationGeneration() == configurationGeneration,
+              pairingConfigurationGeneration == currentPairingGeneration,
+              self.deviceEndpointIp == deviceEndpointIp,
+              getPort(for: .rppairing) == rpPort,
+              pairingFileType == .rppairing else {
+            releaseConnectionHandles()
+            throw IdeviceGatewayError(.connectionFailed, reason: "Connection configuration changed while establishing the tunnel")
+        }
+        nextTunnelSessionID &+= 1
+        activeTunnelSessionID = nextTunnelSessionID
+        cachedTunnelIdentity = GatewayTunnelIdentity(
+            endpointIP: deviceEndpointIp,
+            remotePairingPort: rpPort,
+            connectionConfigurationGeneration: configurationGeneration,
+            pairingConfigurationGeneration: currentPairingGeneration
+        )
+        cellularHandoffSessionID = nil
+        debugLog("[IdeviceGateway] new Remote Pairing and TLS-PSK/CDTunnel handshakes completed (session=\(nextTunnelSessionID))")
     }
 
     private enum PairingErrorCode: Int32 {
