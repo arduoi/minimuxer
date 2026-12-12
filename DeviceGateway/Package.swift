@@ -75,6 +75,11 @@ let package = Package(
                 "DeviceGatewayLogging.swift"
             ]
         ),
+        .testTarget(
+            name: "DeviceGatewayAPITests",
+            dependencies: ["DeviceGatewayAPI"],
+            path: "Tests"
+        ),
 
         // Dynamic Idevice Target
         .target(

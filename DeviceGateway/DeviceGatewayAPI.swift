@@ -38,6 +38,26 @@ public struct Socks5ProxyConfiguration: Sendable, Equatable {
     }
 }
 
+/// One atomic snapshot of the connection inputs used by an FFI operation.
+package struct GatewayConnectionConfigurationSnapshot: Sendable, Equatable {
+    package let endpointIP: String?
+    package let port: UInt16
+    package let socks5ProxyConfiguration: Socks5ProxyConfiguration?
+    package let generation: UInt64
+
+    package init(
+        endpointIP: String?,
+        port: UInt16,
+        socks5ProxyConfiguration: Socks5ProxyConfiguration?,
+        generation: UInt64
+    ) {
+        self.endpointIP = endpointIP
+        self.port = port
+        self.socks5ProxyConfiguration = socks5ProxyConfiguration
+        self.generation = generation
+    }
+}
+
 /// Result of a fresh RSD request made only through the already-cached
 /// Remote Pairing CDTunnel. `stale` means a matching cached tunnel existed,
 /// but the live request failed and its handles have been released.

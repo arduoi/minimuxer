@@ -90,4 +90,40 @@ final class GatewayFFIDispatcherTests: XCTestCase {
         XCTAssertEqual(invalidationCompleted.wait(timeout: .now() + 5), .success)
         XCTAssertEqual(invalidationRanDuringRequest.wait(timeout: .now()), .timedOut)
     }
+
+    func testQueueContinuesAfterTimedOutFFIOperation() async throws {
+        let dispatcher = GatewayFFIDispatcher(label: "GatewayFFIDispatcherTests.Timeout")
+        let operationStarted = DispatchSemaphore(value: 0)
+        let allowTimeoutReturn = DispatchSemaphore(value: 0)
+        let timeoutReturned = DispatchSemaphore(value: 0)
+        let nextOperationRan = DispatchSemaphore(value: 0)
+
+        let timedOutOperation = Task {
+            do {
+                try await dispatcher.perform { () throws -> Void in
+                    operationStarted.signal()
+                    _ = allowTimeoutReturn.wait(timeout: .now() + 5)
+                    throw SimulatedFFITimeout.expired
+                }
+            } catch SimulatedFFITimeout.expired {
+                timeoutReturned.signal()
+            } catch {
+                XCTFail("Unexpected dispatcher error: \(error)")
+            }
+        }
+
+        XCTAssertEqual(operationStarted.wait(timeout: .now() + 5), .success)
+        dispatcher.enqueue {
+            nextOperationRan.signal()
+        }
+        allowTimeoutReturn.signal()
+
+        XCTAssertEqual(timeoutReturned.wait(timeout: .now() + 5), .success)
+        XCTAssertEqual(nextOperationRan.wait(timeout: .now() + 5), .success)
+        await timedOutOperation.value
+    }
+}
+
+private enum SimulatedFFITimeout: Error {
+    case expired
 }

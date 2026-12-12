@@ -32,10 +32,27 @@ open class BaseDeviceGateway: @unchecked Sendable {
         }
     }
 
-    public package(set) var deviceEndpointIp: String? = nil
-    public package(set) var socks5ProxyConfiguration: Socks5ProxyConfiguration? = nil
+    private struct ConnectionConfigurationState {
+        var endpointIP: String?
+        var socks5ProxyConfiguration: Socks5ProxyConfiguration?
+        var protocolPorts: [PairingProtocol: UInt16] = [:]
+        var generation: UInt64 = 0
+    }
+
+    private let connectionConfigurationLock = NSLock()
+    private var connectionConfiguration = ConnectionConfigurationState(endpointIP: nil, socks5ProxyConfiguration: nil)
+
+    public package(set) var deviceEndpointIp: String? {
+        get { connectionConfigurationLock.withLock { connectionConfiguration.endpointIP } }
+        set { setDeviceEndpointIp(newValue) }
+    }
+
+    public package(set) var socks5ProxyConfiguration: Socks5ProxyConfiguration? {
+        get { connectionConfigurationLock.withLock { connectionConfiguration.socks5ProxyConfiguration } }
+        set { setSocks5Proxy(newValue) }
+    }
+
     public package(set) var isInitialized: Bool = false
-    private var protocolPorts: [PairingProtocol: UInt16] = [:]
 
     public init() throws {
         if Self.self === BaseDeviceGateway.self {
@@ -56,7 +73,44 @@ open class BaseDeviceGateway: @unchecked Sendable {
     }
 
     public func getPort(for protocolType: PairingProtocol) -> UInt16 {
-        protocolPorts[protocolType] ?? protocolType.defaultPort
+        connectionConfigurationLock.withLock {
+            connectionConfiguration.protocolPorts[protocolType] ?? protocolType.defaultPort
+        }
+    }
+
+    package func connectionConfigurationSnapshot(
+        for protocolType: PairingProtocol
+    ) -> GatewayConnectionConfigurationSnapshot {
+        connectionConfigurationLock.withLock {
+            GatewayConnectionConfigurationSnapshot(
+                endpointIP: connectionConfiguration.endpointIP,
+                port: connectionConfiguration.protocolPorts[protocolType] ?? protocolType.defaultPort,
+                socks5ProxyConfiguration: connectionConfiguration.socks5ProxyConfiguration,
+                generation: connectionConfiguration.generation
+            )
+        }
+    }
+
+    package func isCurrentConnectionConfiguration(
+        _ snapshot: GatewayConnectionConfigurationSnapshot
+    ) -> Bool {
+        connectionConfigurationLock.withLock {
+            connectionConfiguration.generation == snapshot.generation
+        }
+    }
+
+    /// Publishes resources only while their source configuration is still current.
+    /// The lock is shared with every connection-configuration setter, making the
+    /// generation check and publication one atomic step.
+    @discardableResult
+    package func withCurrentConnectionConfiguration<T>(
+        _ snapshot: GatewayConnectionConfigurationSnapshot,
+        _ publish: () throws -> T
+    ) rethrows -> T? {
+        try connectionConfigurationLock.withLock {
+            guard connectionConfiguration.generation == snapshot.generation else { return nil }
+            return try publish()
+        }
     }
 
     private var logTag: String {
@@ -64,26 +118,42 @@ open class BaseDeviceGateway: @unchecked Sendable {
     }
 
     public func setPort(_ port: UInt16, for protocolType: PairingProtocol) {
-        guard protocolPorts[protocolType] != port else { return }
+        let changedGeneration = connectionConfigurationLock.withLock { () -> UInt64? in
+            let currentPort = connectionConfiguration.protocolPorts[protocolType] ?? protocolType.defaultPort
+            guard currentPort != port else { return nil }
+            connectionConfiguration.protocolPorts[protocolType] = port
+            connectionConfiguration.generation &+= 1
+            return connectionConfiguration.generation
+        }
+        guard let changedGeneration else { return }
         debugLog("[\(logTag)] setPort(\(port), for: .\(protocolType)) called")
-        protocolPorts[protocolType] = port
-        invalidateConnection()
+        invalidateConnection(forConnectionConfigurationGeneration: changedGeneration)
     }
 
     public func setDeviceEndpointIp(_ ip: String?) {
-        debugLog("[\(logTag)] setDeviceEndpointIp(\(ip ?? "nil")) called")
-        guard deviceEndpointIp != ip else {
+        let changedGeneration = connectionConfigurationLock.withLock { () -> UInt64? in
+            guard connectionConfiguration.endpointIP != ip else { return nil }
+            connectionConfiguration.endpointIP = ip
+            connectionConfiguration.generation &+= 1
+            return connectionConfiguration.generation
+        }
+        guard let changedGeneration else {
             debugLog("[\(logTag)] setDeviceEndpointIp: IP is already \(ip ?? "nil"), skipping invalidation")
             return
         }
-        deviceEndpointIp = ip
-        invalidateConnection()
+        debugLog("[\(logTag)] setDeviceEndpointIp(\(ip ?? "nil")) called")
+        invalidateConnection(forConnectionConfigurationGeneration: changedGeneration)
     }
 
     public func setSocks5Proxy(_ configuration: Socks5ProxyConfiguration?) {
-        guard socks5ProxyConfiguration != configuration else { return }
-        socks5ProxyConfiguration = configuration
-        invalidateConnection()
+        let changedGeneration = connectionConfigurationLock.withLock { () -> UInt64? in
+            guard connectionConfiguration.socks5ProxyConfiguration != configuration else { return nil }
+            connectionConfiguration.socks5ProxyConfiguration = configuration
+            connectionConfiguration.generation &+= 1
+            return connectionConfiguration.generation
+        }
+        guard let changedGeneration else { return }
+        invalidateConnection(forConnectionConfigurationGeneration: changedGeneration)
     }
 
     open func testDeviceConnection(ip: String, port: UInt16, timeoutMs: Int) -> Bool {
@@ -97,6 +167,12 @@ open class BaseDeviceGateway: @unchecked Sendable {
 
     open func invalidateConnection() {
         // Subclasses override to invalidate cached handles/tunnels
+    }
+
+    /// Connection-setting changes can invalidate handles from older snapshots.
+    /// The default preserves the legacy invalidation hook for other backends.
+    open func invalidateConnection(forConnectionConfigurationGeneration generation: UInt64) {
+        invalidateConnection()
     }
 
     open func cleanup() {
