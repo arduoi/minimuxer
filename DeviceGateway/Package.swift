@@ -34,6 +34,7 @@ let package = Package(
     ],
     dependencies: [
         .package(path: "../Common"),
+        .package(path: "../GatewayFFIDispatcher"),
         .package(url: "https://github.com/mahee96/RemotePairingKit.git", branch: "main")
 //        .package(path: "../../../../local/RemotePairingKit")
     ],
@@ -71,8 +72,7 @@ let package = Package(
                 "BaseDeviceGateway.swift",
                 "DeviceGatewayAPI.swift",
                 "DeviceGatewayError.swift",
-                "DeviceGatewayLogging.swift",
-                "GatewayFFIDispatcher.swift"
+                "DeviceGatewayLogging.swift"
             ]
         ),
 
@@ -81,6 +81,7 @@ let package = Package(
             name: "IdeviceGateway",
             dependencies: [
                 "DeviceGatewayAPI",
+                .product(name: "GatewayFFIDispatcher", package: "GatewayFFIDispatcher"),
                 .product(name: "MinimuxerCommon", package: "Common"),
                 "IDevice"
             ],
@@ -98,11 +99,6 @@ let package = Package(
                 .product(name: "RPPairing", package: "RemotePairingKit")
             ],
             path: "libimobiledevice"
-        ),
-        .testTarget(
-            name: "DeviceGatewayAPITests",
-            dependencies: ["DeviceGatewayAPI"],
-            path: "Tests"
         )
     ],
     

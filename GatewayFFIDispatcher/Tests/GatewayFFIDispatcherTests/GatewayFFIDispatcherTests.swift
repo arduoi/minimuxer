@@ -1,6 +1,6 @@
 import Dispatch
 import XCTest
-@testable import DeviceGatewayAPI
+@testable import GatewayFFIDispatcher
 
 final class GatewayFFIDispatcherTests: XCTestCase {
     func testEndpointInvalidationWaitsForInFlightRSDRequest() async throws {

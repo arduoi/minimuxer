@@ -9,6 +9,7 @@
 import Foundation
 import IDevice
 import DeviceGatewayAPI
+import GatewayFFIDispatcher
 import MinimuxerCommon
 
 internal final class IdeviceGatewayError: DeviceGatewayError, @unchecked Sendable {
