@@ -529,8 +529,8 @@ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI, @uncheck
             }
         }
         debugLog("[IdeviceGateway] ensureRPConnection() tunnel_create_rppairing succeeded, adapter: \(String(describing: adapter)), handshake: \(String(describing: handshake))")
-        guard let adapter,
-              let handshake,
+        guard adapter != nil,
+              handshake != nil,
               currentConnectionConfigurationGeneration() == configurationGeneration,
               pairingConfigurationGeneration == currentPairingGeneration,
               self.deviceEndpointIp == deviceEndpointIp,

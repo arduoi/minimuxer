@@ -1,5 +1,5 @@
-import DeviceGatewayAPI
-import MinimuxerCommon
+internal import DeviceGatewayAPI
+internal import MinimuxerCommon
 
 enum RetainedTunnelProbeAction: Equatable {
     case reject

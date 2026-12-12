@@ -88,7 +88,11 @@ final internal class NetworkObserverService: NetworkObserverAPI, @unchecked Send
         await onNetworkChanged?()
     }
     
-    func refreshEndpoint(path: NWPath? = nil) async {
+    func refreshEndpoint() async {
+        await refreshEndpoint(path: nil)
+    }
+
+    private func refreshEndpoint(path: NWPath?) async {
         let manager = self.connectionManager
         verboseLog("[minimuxer] [net] refreshing interfaces list and peers")
         let currentPath = path ?? monitor.currentPath
