@@ -1598,7 +1598,9 @@ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI, @uncheck
             try launchAppPre17(appId: appId)
         } else {
             let (_, bundlePath, executableName) = try getAppPaths(appId: appId)
+            let configuration = connectionConfigurationSnapshot(for: .rppairing)
             try performWithService(
+                configuration: configuration,
                 connect: debug_proxy_connect_rsd,
                 cleanup: debug_proxy_free,
                 serviceName: "debug proxy"
@@ -1633,7 +1635,9 @@ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI, @uncheck
         debugLog("[IdeviceGateway] debugProcess() called, pid: \(pid), mode: .\(pairingFileType)")
         try verifyInitialized()
         if pairingFileType == .rppairing {
+            let configuration = connectionConfigurationSnapshot(for: .rppairing)
             try performWithService(
+                configuration: configuration,
                 connect: debug_proxy_connect_rsd,
                 cleanup: debug_proxy_free,
                 serviceName: "debug proxy"
@@ -1746,10 +1750,14 @@ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI, @uncheck
     }
 
     private func mountPersonalizedDdiRsd(image: Data, trustcache: Data, manifest: Data) throws {
+        let configuration = connectionConfigurationSnapshot(for: .rppairing)
         var chipID: UInt64 = 0
-        try performWithService(connect: lockdownd_connect_rsd, cleanup: { client in
-            lockdownd_client_free(client)
-        }, serviceName: "lockdownd") { lockdownClient in
+        try performWithService(
+            configuration: configuration,
+            connect: lockdownd_connect_rsd,
+            cleanup: { client in lockdownd_client_free(client) },
+            serviceName: "lockdownd"
+        ) { lockdownClient in
             var plistVal: plist_t? = nil
             verboseLog("[IdeviceGateway] mountPersonalizedDdiRsd() getting UniqueChipID")
             let valErr = lockdownd_get_value(lockdownClient, "UniqueChipID", nil, &plistVal)
@@ -1767,7 +1775,12 @@ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI, @uncheck
             }
         }
 
-        try performWithService(connect: image_mounter_connect_rsd, cleanup: image_mounter_free, serviceName: "image mounter") { mounterClient in
+        try performWithService(
+            configuration: configuration,
+            connect: image_mounter_connect_rsd,
+            cleanup: image_mounter_free,
+            serviceName: "image mounter"
+        ) { mounterClient in
 //            if try isDeveloperDiskImageMounted(mounterClient: mounterClient) {
 //                verboseLog("[IdeviceGateway] DeveloperDiskImage already mounted. Bypassing personalization.")
 //                return
