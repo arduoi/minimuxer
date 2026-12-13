@@ -7,7 +7,32 @@ enum RetainedTunnelProbeAction: Equatable {
     case recover
 }
 
+enum ReadinessPreflightAction: Equatable {
+    case probeRetainedTunnel
+    case proceed
+    case rejectUnreachable
+}
+
 enum CellularHandoffPolicy {
+    static func readinessPreflightAction(
+        peerReachable: Bool,
+        isCellularPath: Bool,
+        isEmbeddedTailscaleTransport: Bool,
+        connectionMode: DeviceConnectionMode,
+        pairingType: PairingProtocol
+    ) -> ReadinessPreflightAction {
+        if canProbeRetainedTunnel(
+            isCellularPath: isCellularPath,
+            isEmbeddedTailscaleTransport: isEmbeddedTailscaleTransport,
+            connectionMode: connectionMode,
+            pairingType: pairingType
+        ) {
+            // A successful fresh TCP check does not prove a retained CDTunnel.
+            return .probeRetainedTunnel
+        }
+        return peerReachable ? .proceed : .rejectUnreachable
+    }
+
     static func canProbeRetainedTunnel(
         isCellularPath: Bool,
         isEmbeddedTailscaleTransport: Bool,

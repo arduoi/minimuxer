@@ -181,7 +181,14 @@ final internal class MinimuxerImpl: MinimuxerAPI {
         
         let peerReachable = testDeviceConnection(ifaddr: deviceIp)
         var retainedTunnelVerified = false
-        if !peerReachable {
+        let preflightAction = CellularHandoffPolicy.readinessPreflightAction(
+            peerReachable: peerReachable,
+            isCellularPath: self.network.isCellularSatisfied,
+            isEmbeddedTailscaleTransport: embeddedTailscaleTransport,
+            connectionMode: connectionMode,
+            pairingType: pairingType
+        )
+        if preflightAction != .proceed {
             let canProbeRetainedTunnel = CellularHandoffPolicy.canProbeRetainedTunnel(
                 isCellularPath: self.network.isCellularSatisfied,
                 isEmbeddedTailscaleTransport: embeddedTailscaleTransport,
@@ -228,6 +235,18 @@ final internal class MinimuxerImpl: MinimuxerAPI {
             } catch {
                 return .failure(error)
             }
+        }
+
+        if canUseCellularTransport && !retainedTunnelVerified {
+            let recoveredProbe = await self.gateway.probeRetainedRPPairingTunnel(
+                endpointIP: deviceIp,
+                remotePairingPort: self.gateway.servicePort
+            )
+            guard CellularHandoffPolicy.action(recoveredProbe) == .reuse else {
+                debugLog("[minimuxer] recovered cellular connection did not retain a live CDTunnel")
+                return .failure(.notReachable("No live retained Remote Pairing session is available for cellular readiness"))
+            }
+            retainedTunnelVerified = true
         }
 
         verboseLog("minimuxer status (.\(activeProtocol)): device identity verified via \(retainedTunnelVerified ? "retained CDTunnel RSD" : "live gateway request") started=\(self.proxyServer.isListening)")

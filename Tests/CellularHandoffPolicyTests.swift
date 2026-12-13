@@ -51,6 +51,40 @@ final class CellularHandoffPolicyTests: XCTestCase {
         ))
     }
 
+    func testCellularRequiresRetainedProbeEvenWhenTcpProbeSucceeds() {
+        let preflight = CellularHandoffPolicy.readinessPreflightAction(
+            peerReachable: true,
+            isCellularPath: true,
+            isEmbeddedTailscaleTransport: true,
+            connectionMode: .remoteServer,
+            pairingType: .rppairing
+        )
+
+        XCTAssertEqual(preflight, .probeRetainedTunnel)
+        XCTAssertEqual(CellularHandoffPolicy.action(.notAvailable), .reject)
+
+        XCTAssertEqual(
+            CellularHandoffPolicy.readinessPreflightAction(
+                peerReachable: true,
+                isCellularPath: false,
+                isEmbeddedTailscaleTransport: true,
+                connectionMode: .remoteServer,
+                pairingType: .rppairing
+            ),
+            .proceed
+        )
+        XCTAssertEqual(
+            CellularHandoffPolicy.readinessPreflightAction(
+                peerReachable: false,
+                isCellularPath: false,
+                isEmbeddedTailscaleTransport: true,
+                connectionMode: .remoteServer,
+                pairingType: .rppairing
+            ),
+            .rejectUnreachable
+        )
+    }
+
     func testEndpointPreservationRequiresSameAddressAndMatchingCachedTunnel() {
         let common = (
             isCellularPath: true,
