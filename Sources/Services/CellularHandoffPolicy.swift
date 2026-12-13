@@ -13,21 +13,58 @@ enum ReadinessPreflightAction: Equatable {
     case rejectUnreachable
 }
 
+enum RemoteEndpointRefreshAction: Equatable {
+    case update
+    case preserveForLiveProbe
+    case clear
+}
+
 enum CellularHandoffPolicy {
+    static func canRetainExistingTunnel(
+        isEmbeddedTailscaleTransport: Bool,
+        connectionMode: DeviceConnectionMode,
+        pairingType: PairingProtocol
+    ) -> Bool {
+        isEmbeddedTailscaleTransport
+            && connectionMode == .remoteServer
+            && pairingType == .rppairing
+    }
+
+    static func shouldCheckRetainedTunnelBeforePortResolution(
+        tcpProbeSucceeded: Bool,
+        isEmbeddedTailscaleTransport: Bool,
+        connectionMode: DeviceConnectionMode,
+        pairingType: PairingProtocol
+    ) -> Bool {
+        !tcpProbeSucceeded && canRetainExistingTunnel(
+            isEmbeddedTailscaleTransport: isEmbeddedTailscaleTransport,
+            connectionMode: connectionMode,
+            pairingType: pairingType
+        )
+    }
+
     static func readinessPreflightAction(
         peerReachable: Bool,
         isCellularPath: Bool,
         isEmbeddedTailscaleTransport: Bool,
         connectionMode: DeviceConnectionMode,
-        pairingType: PairingProtocol
+        pairingType: PairingProtocol,
+        hasMatchingCachedTunnel: Bool = false
     ) -> ReadinessPreflightAction {
         if canProbeRetainedTunnel(
             isCellularPath: isCellularPath,
             isEmbeddedTailscaleTransport: isEmbeddedTailscaleTransport,
             connectionMode: connectionMode,
             pairingType: pairingType
-        ) {
-            // A successful fresh TCP check does not prove a retained CDTunnel.
+        ) || (!peerReachable
+            && hasMatchingCachedTunnel
+            && canRetainExistingTunnel(
+                isEmbeddedTailscaleTransport: isEmbeddedTailscaleTransport,
+                connectionMode: connectionMode,
+                pairingType: pairingType
+            )) {
+            // A successful TCP probe does not prove a retained CDTunnel. A
+            // matching tunnel can still be checked during a transitional path.
             return .probeRetainedTunnel
         }
         return peerReachable ? .proceed : .rejectUnreachable
@@ -40,18 +77,21 @@ enum CellularHandoffPolicy {
         pairingType: PairingProtocol
     ) -> Bool {
         isCellularPath
-            && isEmbeddedTailscaleTransport
-            && connectionMode == .remoteServer
-            && pairingType == .rppairing
+            && canRetainExistingTunnel(
+                isEmbeddedTailscaleTransport: isEmbeddedTailscaleTransport,
+                connectionMode: connectionMode,
+                pairingType: pairingType
+            )
     }
 
     static func shouldResolveServicePortAfterFailedProbe(
         isCellularPath: Bool,
         isEmbeddedTailscaleTransport: Bool,
         connectionMode: DeviceConnectionMode,
-        pairingType: PairingProtocol
+        pairingType: PairingProtocol,
+        hasMatchingCachedTunnel: Bool = false
     ) -> Bool {
-        !canProbeRetainedTunnel(
+        !hasMatchingCachedTunnel && !canProbeRetainedTunnel(
             isCellularPath: isCellularPath,
             isEmbeddedTailscaleTransport: isEmbeddedTailscaleTransport,
             connectionMode: connectionMode,
@@ -60,7 +100,6 @@ enum CellularHandoffPolicy {
     }
 
     static func shouldPreserveRemoteEndpoint(
-        isCellularPath: Bool,
         isEmbeddedTailscaleTransport: Bool,
         connectionMode: DeviceConnectionMode,
         endpointIP: String,
@@ -68,8 +107,7 @@ enum CellularHandoffPolicy {
         pairingType: PairingProtocol,
         hasMatchingCachedTunnel: Bool
     ) -> Bool {
-        canProbeRetainedTunnel(
-            isCellularPath: isCellularPath,
+        canRetainExistingTunnel(
             isEmbeddedTailscaleTransport: isEmbeddedTailscaleTransport,
             connectionMode: connectionMode,
             pairingType: pairingType
@@ -77,6 +115,22 @@ enum CellularHandoffPolicy {
             && !endpointIP.isEmpty
             && endpointIP == previousEndpointIP
             && hasMatchingCachedTunnel
+    }
+
+    static func remoteEndpointRefreshAction(
+        isReachable: Bool,
+        preserveForLiveProbe: Bool
+    ) -> RemoteEndpointRefreshAction {
+        if isReachable { return .update }
+        return preserveForLiveProbe ? .preserveForLiveProbe : .clear
+    }
+
+    static func shouldVerifyRetainedTunnelAfterRecovery(
+        canUseCellularTransport: Bool,
+        retainedProbeAttempted: Bool,
+        retainedTunnelVerified: Bool
+    ) -> Bool {
+        !retainedTunnelVerified && (canUseCellularTransport || retainedProbeAttempted)
     }
 
     static func action(

@@ -10,6 +10,13 @@ import Foundation
 internal import MinimuxerCommon
 internal import DeviceGatewayAPI
 
+struct RemoteEndpointPreservationDiagnostics: Sendable {
+    let retainedTunnelCheckPerformed: Bool
+    let hasMatchingCachedTunnel: Bool
+    let preserveEndpoint: Bool
+    let reason: String
+}
+
 actor DeviceConnectionManager {
     let deviceProvider: DeviceProvider
     var gateway: any DeviceGatewayAPI {
@@ -19,7 +26,12 @@ actor DeviceConnectionManager {
     private var interfacesCache: Set<NetInfo> = []
     private var connectionConfigCache: ConnectionConfigBinding?
     private var lastConnectionMode: DeviceConnectionMode? = nil
-    private var canPreserveRemoteEndpointForCellularHandoff = false
+    private var remoteEndpointPreservationDiagnostics = RemoteEndpointPreservationDiagnostics(
+        retainedTunnelCheckPerformed: false,
+        hasMatchingCachedTunnel: false,
+        preserveEndpoint: false,
+        reason: "not evaluated"
+    )
     
     // local vpn params
     var vpnIface: TunnelNetInfo?
@@ -49,7 +61,12 @@ actor DeviceConnectionManager {
 
     func bindConnectionConfig(_ binding: ConnectionConfigBinding) {
         connectionConfigCache = binding
-        canPreserveRemoteEndpointForCellularHandoff = false
+        remoteEndpointPreservationDiagnostics = RemoteEndpointPreservationDiagnostics(
+            retainedTunnelCheckPerformed: false,
+            hasMatchingCachedTunnel: false,
+            preserveEndpoint: false,
+            reason: "connection configuration rebound"
+        )
         // ensure started if not started already
         let connectionMode = binding.getConnectionMode()
         verboseLog("""
@@ -69,8 +86,8 @@ actor DeviceConnectionManager {
         connectionConfigCache?.isEmbeddedTailscaleTransport() ?? false
     }
 
-    func shouldPreserveRemoteEndpointForCellularHandoff() -> Bool {
-        canPreserveRemoteEndpointForCellularHandoff
+    func endpointPreservationDiagnostics() -> RemoteEndpointPreservationDiagnostics {
+        remoteEndpointPreservationDiagnostics
     }
 
     private func tcpProbe(_ ip: String?, resolveServicePort: Bool = true) async -> Bool {
@@ -99,6 +116,30 @@ actor DeviceConnectionManager {
         return reachable
     }
 
+    private func retryTCPProbeAfterServicePortResolution(_ ip: String?) async -> Bool {
+        guard let ip, !ip.isEmpty,
+              let resolver = connectionConfigCache?.resolveServicePort
+        else {
+            return false
+        }
+
+        let currentProtocol = gateway.pairingFileType
+        let currentPort = gateway.servicePort
+        let resolved = await resolver(ServicePort(protocolType: currentProtocol, port: currentPort))
+        guard resolved.port != currentPort else { return false }
+
+        let reachable = gateway.testDeviceConnection(
+            ip: ip,
+            port: resolved.port,
+            timeoutMs: deviceProbeTimeout
+        )
+        if reachable {
+            gateway.setPort(resolved.port, for: currentProtocol)
+            debugLog("[minimuxer] [iface] service-port retry reached \(ip):\(resolved.port)")
+        }
+        return reachable
+    }
+
     @discardableResult
     func refresh(quietScan: Bool = false, isCellularPath: Bool = false) async -> Bool {
         let connectionMode = getPreferredConnectionMode()
@@ -110,7 +151,12 @@ actor DeviceConnectionManager {
                 return false
             
             case .localVPN:
-                canPreserveRemoteEndpointForCellularHandoff = false
+                remoteEndpointPreservationDiagnostics = RemoteEndpointPreservationDiagnostics(
+                    retainedTunnelCheckPerformed: false,
+                    hasMatchingCachedTunnel: false,
+                    preserveEndpoint: false,
+                    reason: "local VPN connection mode"
+                )
                 // cache last state in locals
                 let lastInterfacesCache = interfacesCache
                 let lastVpnIface = vpnIface
@@ -179,54 +225,82 @@ actor DeviceConnectionManager {
                 let rawServerIp = connectionConfigCache?.getRemoteServerIp()
                 let serverIp = (rawServerIp?.isEmpty ?? true) ? nil : rawServerIp
                 let embeddedTailscaleTransport = connectionConfigCache?.isEmbeddedTailscaleTransport() == true
-                let canProbeRetainedTunnel = CellularHandoffPolicy.canProbeRetainedTunnel(
-                    isCellularPath: isCellularPath,
+                let canRetainExistingTunnel = CellularHandoffPolicy.canRetainExistingTunnel(
                     isEmbeddedTailscaleTransport: embeddedTailscaleTransport,
                     connectionMode: connectionMode,
                     pairingType: gateway.pairingFileType
                 )
-                let reachable = await tcpProbe(
-                    serverIp,
-                    resolveServicePort: CellularHandoffPolicy.shouldResolveServicePortAfterFailedProbe(
-                        isCellularPath: isCellularPath,
-                        isEmbeddedTailscaleTransport: embeddedTailscaleTransport,
-                        connectionMode: connectionMode,
-                        pairingType: gateway.pairingFileType
-                    )
-                )
-                var preserveCachedSession = false
-                if !reachable,
-                   let serverIp,
-                   canProbeRetainedTunnel {
-                    let hasMatchingCachedTunnel = await gateway.hasRetainedRPPairingTunnel(
+
+                // Probe the TCP endpoint, then inspect an existing tunnel before
+                // service-port discovery can mutate the gateway generation.
+                var reachable = await tcpProbe(serverIp, resolveServicePort: false)
+                var retainedTunnelCheckPerformed = false
+                var hasMatchingCachedTunnel = false
+                if CellularHandoffPolicy.shouldCheckRetainedTunnelBeforePortResolution(
+                    tcpProbeSucceeded: reachable,
+                    isEmbeddedTailscaleTransport: embeddedTailscaleTransport,
+                    connectionMode: connectionMode,
+                    pairingType: gateway.pairingFileType
+                ), let serverIp {
+                    retainedTunnelCheckPerformed = true
+                    hasMatchingCachedTunnel = await gateway.hasRetainedRPPairingTunnel(
                         endpointIP: serverIp,
                         remotePairingPort: gateway.servicePort
                     )
-                    preserveCachedSession = CellularHandoffPolicy.shouldPreserveRemoteEndpoint(
-                        isCellularPath: isCellularPath,
-                        isEmbeddedTailscaleTransport: connectionConfigCache?.isEmbeddedTailscaleTransport() == true,
-                        connectionMode: connectionMode,
-                        endpointIP: serverIp,
-                        previousEndpointIP: remoteServerIp,
-                        pairingType: gateway.pairingFileType,
-                        hasMatchingCachedTunnel: hasMatchingCachedTunnel
-                    )
-                    if preserveCachedSession {
-                        debugLog("[minimuxer] [iface] preserving the unchanged endpoint for an existing CDTunnel; readiness will issue a live RSD probe")
-                    }
                 }
+                if !reachable,
+                   CellularHandoffPolicy.shouldResolveServicePortAfterFailedProbe(
+                       isCellularPath: isCellularPath,
+                       isEmbeddedTailscaleTransport: embeddedTailscaleTransport,
+                       connectionMode: connectionMode,
+                       pairingType: gateway.pairingFileType,
+                       hasMatchingCachedTunnel: hasMatchingCachedTunnel
+                   ) {
+                    reachable = await retryTCPProbeAfterServicePortResolution(serverIp)
+                }
+
+                let endpointUnchanged = serverIp != nil && serverIp == remoteServerIp
+                let preserveCachedSession = !reachable && CellularHandoffPolicy.shouldPreserveRemoteEndpoint(
+                    isEmbeddedTailscaleTransport: embeddedTailscaleTransport,
+                    connectionMode: connectionMode,
+                    endpointIP: serverIp ?? "",
+                    previousEndpointIP: remoteServerIp,
+                    pairingType: gateway.pairingFileType,
+                    hasMatchingCachedTunnel: hasMatchingCachedTunnel
+                )
+                let reason: String
+                if reachable {
+                    reason = "TCP probe succeeded"
+                } else if serverIp == nil {
+                    reason = "remote endpoint is missing"
+                } else if !canRetainExistingTunnel {
+                    reason = "transport/protocol is not eligible for retained-tunnel preservation"
+                } else if !hasMatchingCachedTunnel {
+                    reason = "no retained tunnel matches the current configuration"
+                } else if !endpointUnchanged {
+                    reason = "retained tunnel matched, but the configured endpoint changed"
+                } else {
+                    reason = "matching retained tunnel and unchanged endpoint; live RSD check required"
+                }
+                let diagnostics = RemoteEndpointPreservationDiagnostics(
+                    retainedTunnelCheckPerformed: retainedTunnelCheckPerformed,
+                    hasMatchingCachedTunnel: hasMatchingCachedTunnel,
+                    preserveEndpoint: preserveCachedSession,
+                    reason: reason
+                )
+                let previousPreserveDecision = remoteEndpointPreservationDiagnostics.preserveEndpoint
+                remoteEndpointPreservationDiagnostics = diagnostics
 
                 if self.lastConnectionMode == connectionMode &&
                     serverIp == remoteServerIp &&
                     reachable == isRemoteServerIpReachable &&
-                    preserveCachedSession == canPreserveRemoteEndpointForCellularHandoff
+                    preserveCachedSession == previousPreserveDecision
                 {
                     debugLog("[minimuxer] [iface] no remote server state changes detected, skipping refresh")
                     return false
                 }
                 remoteServerIp = serverIp
                 isRemoteServerIpReachable = reachable
-                canPreserveRemoteEndpointForCellularHandoff = preserveCachedSession
                 // set states for this mode
                 // NOTE: we do not alter user configured remote server IP
                 connectionConfigCache?.setRemoteReachable(reachable)

@@ -118,15 +118,29 @@ final internal class MinimuxerImpl: MinimuxerAPI {
         // Tailscale Remote Pairing transport. Other modes retain the Wi-Fi gate.
         let connectionMode = await getConnectionMode()
         let embeddedTailscaleTransport = await self.connectionManager.isEmbeddedTailscaleTransportEnabled()
+        let isCellularPath = self.network.isCellularSatisfied
         let canUseCellularTransport = CellularHandoffPolicy.canProbeRetainedTunnel(
-            isCellularPath: self.network.isCellularSatisfied,
+            isCellularPath: isCellularPath,
             isEmbeddedTailscaleTransport: embeddedTailscaleTransport,
             connectionMode: connectionMode,
             pairingType: self.gateway.pairingFileType
         )
         if withNetworkCheck && !self.network.isWifiSatisfied && !canUseCellularTransport {
-            debugLog("[minimuxer] minimuxer not ready: no network connection")
-            return .failure(.noConnection("No wifi interface satisfied"))
+            var hasMatchingCachedTunnel = false
+            if CellularHandoffPolicy.canRetainExistingTunnel(
+                isEmbeddedTailscaleTransport: embeddedTailscaleTransport,
+                connectionMode: connectionMode,
+                pairingType: self.gateway.pairingFileType
+            ), let currentEndpointIP = try? await self.endpoint.ip() {
+                hasMatchingCachedTunnel = await self.gateway.hasRetainedRPPairingTunnel(
+                    endpointIP: currentEndpointIP,
+                    remotePairingPort: self.gateway.servicePort
+                )
+            }
+            guard hasMatchingCachedTunnel else {
+                debugLog("[minimuxer] minimuxer not ready: no network connection or matching retained tunnel")
+                return .failure(.noConnection("No wifi interface satisfied"))
+            }
         }
 
         // check connection mode
@@ -181,21 +195,35 @@ final internal class MinimuxerImpl: MinimuxerAPI {
         
         let peerReachable = testDeviceConnection(ifaddr: deviceIp)
         var retainedTunnelVerified = false
-        let preflightAction = CellularHandoffPolicy.readinessPreflightAction(
-            peerReachable: peerReachable,
-            isCellularPath: self.network.isCellularSatisfied,
+        var retainedTunnelProbeAttempted = false
+        var hasMatchingCachedTunnel = false
+        if CellularHandoffPolicy.shouldCheckRetainedTunnelBeforePortResolution(
+            tcpProbeSucceeded: peerReachable,
             isEmbeddedTailscaleTransport: embeddedTailscaleTransport,
             connectionMode: connectionMode,
             pairingType: pairingType
+        ) {
+            hasMatchingCachedTunnel = await self.gateway.hasRetainedRPPairingTunnel(
+                endpointIP: deviceIp,
+                remotePairingPort: self.gateway.servicePort
+            )
+        }
+        let preflightAction = CellularHandoffPolicy.readinessPreflightAction(
+            peerReachable: peerReachable,
+            isCellularPath: isCellularPath,
+            isEmbeddedTailscaleTransport: embeddedTailscaleTransport,
+            connectionMode: connectionMode,
+            pairingType: pairingType,
+            hasMatchingCachedTunnel: hasMatchingCachedTunnel
         )
         if preflightAction != .proceed {
             let canProbeRetainedTunnel = CellularHandoffPolicy.canProbeRetainedTunnel(
-                isCellularPath: self.network.isCellularSatisfied,
+                isCellularPath: isCellularPath,
                 isEmbeddedTailscaleTransport: embeddedTailscaleTransport,
                 connectionMode: connectionMode,
                 pairingType: pairingType
             )
-            guard canProbeRetainedTunnel else {
+            guard canProbeRetainedTunnel || hasMatchingCachedTunnel else {
                 switch connectionMode {
                     case .localVPN:
                         debugLog("[minimuxer] minimuxer not ready: failed to connect to tunnel peer IP")
@@ -208,6 +236,7 @@ final internal class MinimuxerImpl: MinimuxerAPI {
                 }
             }
 
+            retainedTunnelProbeAttempted = true
             let probeResult = await self.gateway.probeRetainedRPPairingTunnel(
                 endpointIP: deviceIp,
                 remotePairingPort: self.gateway.servicePort
@@ -222,10 +251,10 @@ final internal class MinimuxerImpl: MinimuxerAPI {
                 // handles were released on the FFI queue. Try ordinary recovery.
                 debugLog("[minimuxer] retained CDTunnel failed its live RSD probe; attempting normal verified recovery")
             case .reject:
-                // Absence or an identity mismatch is not permission to create a
-                // new tunnel over cellular. That remains a cold-start failure.
-                debugLog("[minimuxer] no matching retained CDTunnel is available for cellular readiness")
-                return .failure(.notReachable("No matching Remote Pairing session is retained for cellular readiness"))
+                // Absence or an identity mismatch is not permission to report
+                // readiness; a cellular cold start still fails here.
+                debugLog("[minimuxer] no matching retained CDTunnel is available for readiness")
+                return .failure(.notReachable("No matching Remote Pairing session is retained for readiness"))
             }
         }
 
@@ -237,14 +266,18 @@ final internal class MinimuxerImpl: MinimuxerAPI {
             }
         }
 
-        if canUseCellularTransport && !retainedTunnelVerified {
+        if CellularHandoffPolicy.shouldVerifyRetainedTunnelAfterRecovery(
+            canUseCellularTransport: canUseCellularTransport,
+            retainedProbeAttempted: retainedTunnelProbeAttempted,
+            retainedTunnelVerified: retainedTunnelVerified
+        ) {
             let recoveredProbe = await self.gateway.probeRetainedRPPairingTunnel(
                 endpointIP: deviceIp,
                 remotePairingPort: self.gateway.servicePort
             )
             guard CellularHandoffPolicy.action(recoveredProbe) == .reuse else {
-                debugLog("[minimuxer] recovered cellular connection did not retain a live CDTunnel")
-                return .failure(.notReachable("No live retained Remote Pairing session is available for cellular readiness"))
+                debugLog("[minimuxer] recovered connection did not retain a live CDTunnel")
+                return .failure(.notReachable("No live retained Remote Pairing session is available for readiness"))
             }
             retainedTunnelVerified = true
         }

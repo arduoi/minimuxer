@@ -151,23 +151,29 @@ final internal class NetworkObserverService: NetworkObserverAPI, @unchecked Send
             
             case .remoteServer:
                 let isReachable = await manager.isRemoteServerIpReachable
+                let preservation = await manager.endpointPreservationDiagnostics()
+                let action = CellularHandoffPolicy.remoteEndpointRefreshAction(
+                    isReachable: isReachable,
+                    preserveForLiveProbe: preservation.preserveEndpoint
+                )
+                let monitorPath = monitor.currentPath
+                debugLog("[minimuxer] [net] remote endpoint decision: eventPath=\(String(describing: currentPath.status)) wifi=\(currentPath.usesInterfaceType(.wifi)) cellular=\(currentPath.usesInterfaceType(.cellular)); monitorPath=\(String(describing: monitorPath.status)) wifi=\(monitorPath.usesInterfaceType(.wifi)) cellular=\(monitorPath.usesInterfaceType(.cellular)); retainedCheck=\(preservation.retainedTunnelCheckPerformed) retainedMatch=\(preservation.hasMatchingCachedTunnel); action=\(action); reason=\(preservation.reason)")
                 if let remoteIp = await manager.remoteServerIp {
                     verboseLog("""
                     [minimuxer] [net] remote server endpoint detected \(isReachable ? "and reachable" : "but unreachable")
                       • remoteServerIp: \(remoteIp)
-                    
+
                     """)
-                    if isReachable {
+                    switch action {
+                    case .update:
                         await self.endpoint.update(remoteIp)
                         self.proxyServer.notifyDeviceAttached(tunnelPeerIp: remoteIp)
-                    } else if await manager.shouldPreserveRemoteEndpointForCellularHandoff() {
-                        // Keep the exact, already-configured endpoint only while its
-                        // matching CDTunnel is cached. isReady() performs the live RSD
-                        // request; explicit endpoint/config changes still invalidate.
+                    case .preserveForLiveProbe:
+                        // Endpoint retention is not readiness. The status callback
+                        // below must complete a fresh, bounded RSD probe first.
                         await self.endpoint.update(remoteIp)
                         self.proxyServer.notifyDeviceAttached(tunnelPeerIp: remoteIp)
-                        debugLog("[minimuxer] [net] kept the same endpoint for a cached cellular CDTunnel handoff")
-                    } else {
+                    case .clear:
                         await self.endpoint.clear()
                         self.proxyServer.notifyDeviceDetached()
                     }
