@@ -53,6 +53,7 @@ private enum RetainedRSDProbeAttempt: Sendable {
 
 private enum RetainedRSDProbeError: Error {
     case transientTransport(code: Int32, message: String)
+    case closedAdapter(String)
     case invalidResponse(String)
 }
 
@@ -253,7 +254,10 @@ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI, @uncheck
             let code = error.pointee.code
             let message = getErrorMessage(from: error)
             safeFreeError(error)
-            if RetainedRSDProbeRetryPolicy.isTransientTransportError(code: code) {
+            if RetainedRSDProbeRetryPolicy.isDefinitivelyClosedAdapter(message: message) {
+                throw RetainedRSDProbeError.closedAdapter(message)
+            }
+            if RetainedRSDProbeRetryPolicy.isTransientTransportError(code: code, message: message) {
                 throw RetainedRSDProbeError.transientTransport(code: code, message: message)
             }
             throw RetainedRSDProbeError.invalidResponse(
@@ -273,7 +277,10 @@ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI, @uncheck
             let code = error.pointee.code
             let message = getErrorMessage(from: error)
             safeFreeError(error)
-            if RetainedRSDProbeRetryPolicy.isTransientTransportError(code: code) {
+            if RetainedRSDProbeRetryPolicy.isDefinitivelyClosedAdapter(message: message) {
+                throw RetainedRSDProbeError.closedAdapter(message)
+            }
+            if RetainedRSDProbeRetryPolicy.isTransientTransportError(code: code, message: message) {
                 throw RetainedRSDProbeError.transientTransport(code: code, message: message)
             }
             throw RetainedRSDProbeError.invalidResponse(
@@ -359,6 +366,10 @@ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI, @uncheck
                 let settleDelaySeconds = RetainedRSDProbeRetryPolicy.pathSettleDelayNanoseconds / 1_000_000_000
                 debugLog("[IdeviceGateway] retained RSD probe timed out or lost transport (code \(code): \(message)); retaining session \(sessionID) for one recheck after \(settleDelaySeconds)s path settling")
                 return .retry(token)
+            case .closedAdapter(let message):
+                debugLog("[IdeviceGateway] retained RSD probe found a definitively closed adapter (session=\(sessionID)): \(message); releasing stale handles without a path-settle retry")
+                releaseConnectionHandles()
+                return .finished(.stale)
             case .invalidResponse(let message):
                 debugLog("[IdeviceGateway] retained RSD probe returned an invalid response (session=\(sessionID)): \(message); releasing stale handles")
                 releaseConnectionHandles()
@@ -408,7 +419,14 @@ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI, @uncheck
                 pendingRetainedRSDProbeRetry = nil
                 return .notAvailable
             }
-            debugLog("[IdeviceGateway] bounded retained RSD recheck failed through session \(token.sessionID) (\(error)); releasing stale handles")
+            switch error {
+            case .closedAdapter(let message):
+                debugLog("[IdeviceGateway] bounded retained RSD recheck found a definitively closed adapter through session \(token.sessionID) (\(message)); releasing stale handles")
+            case .transientTransport(let code, let message):
+                debugLog("[IdeviceGateway] bounded retained RSD recheck still failed transiently through session \(token.sessionID) (code \(code): \(message)); releasing stale handles after the single retry")
+            case .invalidResponse(let message):
+                debugLog("[IdeviceGateway] bounded retained RSD recheck returned an invalid response through session \(token.sessionID) (\(message)); releasing stale handles")
+            }
             releaseConnectionHandles()
             return .stale
         } catch {

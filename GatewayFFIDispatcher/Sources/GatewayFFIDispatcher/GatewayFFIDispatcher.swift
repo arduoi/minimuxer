@@ -61,8 +61,13 @@ public struct GatewayTunnelIdentity: Equatable, Sendable {
 public enum RetainedRSDProbeRetryPolicy {
     public static let pathSettleDelayNanoseconds: UInt64 = 6_000_000_000
 
-    public static func isTransientTransportError(code: Int32) -> Bool {
-        code == 1 || code == 109 // IdeviceError.Socket / IdeviceError.Timeout
+    public static func isDefinitivelyClosedAdapter(message: String) -> Bool {
+        message.localizedCaseInsensitiveContains("adapter closed")
+    }
+
+    public static func isTransientTransportError(code: Int32, message: String) -> Bool {
+        guard !isDefinitivelyClosedAdapter(message: message) else { return false }
+        return code == 1 || code == 109 // IdeviceError.Socket / IdeviceError.Timeout
     }
 }
 

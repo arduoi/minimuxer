@@ -12,9 +12,19 @@ final class GatewayFFIDispatcherTests: XCTestCase {
         )
         var budget = RetainedTunnelProbeRetryBudget(sessionID: 2, identity: identity)
 
-        XCTAssertTrue(RetainedRSDProbeRetryPolicy.isTransientTransportError(code: 1))
-        XCTAssertTrue(RetainedRSDProbeRetryPolicy.isTransientTransportError(code: 109))
-        XCTAssertFalse(RetainedRSDProbeRetryPolicy.isTransientTransportError(code: 13))
+        XCTAssertTrue(RetainedRSDProbeRetryPolicy.isTransientTransportError(
+            code: 1,
+            message: "NetworkUnreachable, error: network path changing"
+        ))
+        XCTAssertTrue(RetainedRSDProbeRetryPolicy.isTransientTransportError(code: 109, message: "Operation Timeout"))
+        XCTAssertFalse(RetainedRSDProbeRetryPolicy.isTransientTransportError(code: 13, message: "unexpected response"))
+        XCTAssertTrue(RetainedRSDProbeRetryPolicy.isDefinitivelyClosedAdapter(
+            message: "NetworkUnreachable, error: adapter closed"
+        ))
+        XCTAssertFalse(RetainedRSDProbeRetryPolicy.isTransientTransportError(
+            code: 1,
+            message: "NetworkUnreachable, error: adapter closed"
+        ))
 
         XCTAssertFalse(budget.consumeRetry(sessionID: 3, identity: identity))
         XCTAssertFalse(budget.consumeRetry(
