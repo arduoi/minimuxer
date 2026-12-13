@@ -22,7 +22,8 @@ final internal class NetworkObserverService: NetworkObserverAPI, @unchecked Send
     let endpoint: DeviceEndpoint
     let proxyServer: UsbmuxdProxyServer
 
-    private let monitor = NWPathMonitor()
+    private var monitor = NWPathMonitor()
+    private let monitorLock = NSLock()
     private let queue = DispatchQueue(label: "net.monitor")
     private let state = State()
 
@@ -56,21 +57,24 @@ final internal class NetworkObserverService: NetworkObserverAPI, @unchecked Send
         await state.with { $0.started = true }
         verboseLog("[minimuxer] [net] monitor started")
 
-        let paths = AsyncStream<NWPath> { [weak self] continuation in
+        let monitor = NWPathMonitor()
+        monitorLock.withLock { self.monitor = monitor }
+        let paths = AsyncStream<NWPath>(bufferingPolicy: .bufferingNewest(1)) { [weak self] continuation in
             guard let self = self else {
                 continuation.finish()
                 return
             }
-            self.monitor.pathUpdateHandler = { path in
+            monitor.pathUpdateHandler = { path in
                 self.pathSubject.send(path)
                 continuation.yield(path)
             }
         }
 
-        self.monitor.start(queue: self.queue)
+        monitor.start(queue: self.queue)
 
         let task = Task.detached { [weak self] in
             for await path in paths {
+                guard !Task.isCancelled else { break }
                 verboseLog("[minimuxer] [net] path changed, status: \(path.status)")
                 await self?.handleNetworkChange(path)
             }
@@ -95,7 +99,7 @@ final internal class NetworkObserverService: NetworkObserverAPI, @unchecked Send
     private func refreshEndpoint(path: NWPath?) async {
         let manager = self.connectionManager
         verboseLog("[minimuxer] [net] refreshing interfaces list and peers")
-        let currentPath = path ?? monitor.currentPath
+        let currentPath = path ?? monitorLock.withLock { monitor.currentPath }
         let isCellularPath = currentPath.status == .satisfied
             && currentPath.usesInterfaceType(.cellular)
             && !currentPath.usesInterfaceType(.wifi)
@@ -156,7 +160,7 @@ final internal class NetworkObserverService: NetworkObserverAPI, @unchecked Send
                     isReachable: isReachable,
                     preserveForLiveProbe: preservation.preserveEndpoint
                 )
-                let monitorPath = monitor.currentPath
+                let monitorPath = monitorLock.withLock { monitor.currentPath }
                 debugLog("[minimuxer] [net] remote endpoint decision: eventPath=\(String(describing: currentPath.status)) wifi=\(currentPath.usesInterfaceType(.wifi)) cellular=\(currentPath.usesInterfaceType(.cellular)); monitorPath=\(String(describing: monitorPath.status)) wifi=\(monitorPath.usesInterfaceType(.wifi)) cellular=\(monitorPath.usesInterfaceType(.cellular)); retainedCheck=\(preservation.retainedTunnelCheckPerformed) retainedMatch=\(preservation.hasMatchingCachedTunnel); action=\(action); reason=\(preservation.reason)")
                 if let remoteIp = await manager.remoteServerIp {
                     verboseLog("""
@@ -187,37 +191,42 @@ final internal class NetworkObserverService: NetworkObserverAPI, @unchecked Send
     
     @discardableResult
     func stop() async -> Bool {
-        let isStarted = await state.with { $0.started }
+        let (isStarted, observationTask) = await state.with { state -> (Bool, Task<Void, Never>?) in
+            guard state.started else { return (false, nil) }
+            state.started = false
+            let task = state.observationTask
+            state.observationTask = nil
+            return (true, task)
+        }
         guard isStarted else {
             verboseLog("[minimuxer] [net] monitor already stopped")
             return false
         }
 
-        self.monitor.cancel()
-        await state.with {
-            $0.observationTask?.cancel()
-            $0.observationTask = nil
-            $0.started = false
-        }
+        let monitor = monitorLock.withLock { self.monitor }
+        monitor.pathUpdateHandler = nil
+        monitor.cancel()
+        observationTask?.cancel()
+        await observationTask?.value
         
         verboseLog("[minimuxer] [net] monitor stopped")
         return true
     }
     
     var isWifiSatisfied: Bool {
-        let path = monitor.currentPath
+        let path = monitorLock.withLock { monitor.currentPath }
         return path.status == .satisfied && path.usesInterfaceType(.wifi)
     }
 
     var isCellularSatisfied: Bool {
-        let path = monitor.currentPath
+        let path = monitorLock.withLock { monitor.currentPath }
         return path.status == .satisfied
             && path.usesInterfaceType(.cellular)
             && !path.usesInterfaceType(.wifi)
     }
     
     var isWiredSatisfied: Bool {
-        let path = monitor.currentPath
+        let path = monitorLock.withLock { monitor.currentPath }
         return path.status == .satisfied && path.usesInterfaceType(.wiredEthernet)
     }
     
@@ -229,7 +238,7 @@ final internal class NetworkObserverService: NetworkObserverAPI, @unchecked Send
     }
     
     var isBridgeSatisfied: Bool {
-        let path = monitor.currentPath
+        let path = monitorLock.withLock { monitor.currentPath }
         if path.status == .satisfied && path.usesInterfaceType(.other) {
             return true
         }

@@ -373,26 +373,36 @@ final internal class MinimuxerImpl: MinimuxerAPI {
         }
         await self.network.start()
 
-        // actor serialization scope
-        await state.with{
-            $0.status = .inprogress     // mark inprogress
-            $0.lastDocsPath = mountPath // record the mountPath
-            $0.preferredProtocol = preferred
-        }
-        // let idevice initialize its state
-        try await runWithChecks("while starting gateway", catchAll: { .invalidPairing(protocol: self.activeProtocol, reason: $0) }) {
-            try await self.gateway.start(pairingFileContent: pairingFile, preferred: preferred)
-        }
-        if self.gateway.requiresUsbmuxd {
-            // retarget usbmuxd to our fake usbmuxd server (over network)
-            retargetUsbmuxdAddr()
-            // start our fake usbmuxd server for clients if required
-            try await restartMuxerServer()
-        }
-        
-        // mark ready!
-        await state.with{
-            $0.status = .started
+        do {
+            // actor serialization scope
+            await state.with{
+                $0.status = .inprogress     // mark inprogress
+                $0.lastDocsPath = mountPath // record the mountPath
+                $0.preferredProtocol = preferred
+            }
+            // let idevice initialize its state
+            try await runWithChecks("while starting gateway", catchAll: { .invalidPairing(protocol: self.activeProtocol, reason: $0) }) {
+                try await self.gateway.start(pairingFileContent: pairingFile, preferred: preferred)
+            }
+            if self.gateway.requiresUsbmuxd {
+                // retarget usbmuxd to our fake usbmuxd server (over network)
+                retargetUsbmuxdAddr()
+                // start our fake usbmuxd server for clients if required
+                try await restartMuxerServer()
+            }
+
+            await state.with {
+                $0.status = .started
+            }
+        } catch {
+            await self.network.stop()
+            await self.heartbeat.stop()
+            if self.gateway.requiresUsbmuxd {
+                await self.proxyServer.stop()
+            }
+            try? await self.gateway.stop()
+            await state.with { $0.status = .stopped }
+            throw error
         }
     }
 
@@ -406,11 +416,20 @@ final internal class MinimuxerImpl: MinimuxerAPI {
             return task
         }
         _ = await oldTask?.result       // await cancelled mount task completion
+        // Stop path callbacks before tearing down the gateway so no later
+        // observer event can launch a probe against closing FFI handles.
+        await self.network.stop()
+        await self.heartbeat.stop()
         if self.gateway.requiresUsbmuxd {
             await self.proxyServer.stop()
         }
-        try await runWithChecks("while stopping gateway", catchAll: MinimuxerError.close) {
-            try await self.gateway.stop()
+        do {
+            try await runWithChecks("while stopping gateway", catchAll: MinimuxerError.close) {
+                try await self.gateway.stop()
+            }
+        } catch {
+            await state.with { $0.status = .stopped }
+            throw error
         }
         // mark ready!
         await state.with {

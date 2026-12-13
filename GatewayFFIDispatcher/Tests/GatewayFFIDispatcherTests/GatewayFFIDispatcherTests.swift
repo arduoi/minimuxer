@@ -3,6 +3,33 @@ import XCTest
 @testable import GatewayFFIDispatcher
 
 final class GatewayFFIDispatcherTests: XCTestCase {
+    func testRetainedRSDRetryOnlyAllowsOneTransientRetryForSameSessionAndConfiguration() {
+        let identity = GatewayTunnelIdentity(
+            endpointIP: "100.64.0.12",
+            remotePairingPort: 49152,
+            connectionConfigurationGeneration: 7,
+            pairingConfigurationGeneration: 3
+        )
+        var budget = RetainedTunnelProbeRetryBudget(sessionID: 2, identity: identity)
+
+        XCTAssertTrue(RetainedRSDProbeRetryPolicy.isTransientTransportError(code: 1))
+        XCTAssertTrue(RetainedRSDProbeRetryPolicy.isTransientTransportError(code: 109))
+        XCTAssertFalse(RetainedRSDProbeRetryPolicy.isTransientTransportError(code: 13))
+
+        XCTAssertFalse(budget.consumeRetry(sessionID: 3, identity: identity))
+        XCTAssertFalse(budget.consumeRetry(
+            sessionID: 2,
+            identity: GatewayTunnelIdentity(
+                endpointIP: "100.64.0.13",
+                remotePairingPort: 49152,
+                connectionConfigurationGeneration: 7,
+                pairingConfigurationGeneration: 3
+            )
+        ))
+        XCTAssertTrue(budget.consumeRetry(sessionID: 2, identity: identity))
+        XCTAssertFalse(budget.consumeRetry(sessionID: 2, identity: identity))
+    }
+
     func testTunnelIdentityRequiresSameEndpointAndPairingConfiguration() {
         let established = GatewayTunnelIdentity(
             endpointIP: "100.64.0.12",
