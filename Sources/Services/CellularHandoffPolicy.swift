@@ -5,6 +5,7 @@ enum RetainedTunnelProbeAction: Equatable {
     case reject
     case reuse
     case recover
+    case preserve
 }
 
 enum ReadinessPreflightAction: Equatable {
@@ -125,12 +126,15 @@ enum CellularHandoffPolicy {
         return preserveForLiveProbe ? .preserveForLiveProbe : .clear
     }
 
-    static func shouldVerifyRetainedTunnelAfterRecovery(
-        canUseCellularTransport: Bool,
-        retainedProbeAttempted: Bool,
-        retainedTunnelVerified: Bool
+    static func shouldValidateEmbeddedTransportAfterProbe(
+        _ result: DeviceConnectionProbeResult
     ) -> Bool {
-        !retainedTunnelVerified && (canUseCellularTransport || retainedProbeAttempted)
+        switch result {
+        case .proxyUnavailable, .proxyAuthenticationFailed, .transportFailure:
+            true
+        case .reachable, .endpointUnreachable, .timedOut, .invalidConfiguration:
+            false
+        }
     }
 
     static func action(
@@ -140,6 +144,7 @@ enum CellularHandoffPolicy {
         case .notAvailable: return .reject
         case .alive: return .reuse
         case .stale: return .recover
+        case .transientFailure: return .preserve
         }
     }
 }

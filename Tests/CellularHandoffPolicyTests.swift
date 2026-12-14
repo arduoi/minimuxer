@@ -3,7 +3,54 @@ import DeviceGatewayAPI
 import MinimuxerCommon
 @testable import Minimuxer
 
+private actor LifecycleGateCounter {
+    private var active = 0
+    private var maximumActive = 0
+
+    func enter() {
+        active += 1
+        maximumActive = max(maximumActive, active)
+    }
+
+    func leave() { active -= 1 }
+    func maximum() -> Int { maximumActive }
+}
+
 final class CellularHandoffPolicyTests: XCTestCase {
+    func testAsyncLifecycleGateSerializesOverlappingTransitions() async {
+        let gate = AsyncLifecycleGate()
+        let counter = LifecycleGateCounter()
+
+        let start = Task {
+            await gate.acquire()
+            await counter.enter()
+            try? await Task.sleep(nanoseconds: 20_000_000)
+            await counter.leave()
+            await gate.release()
+        }
+        let stop = Task {
+            await gate.acquire()
+            await counter.enter()
+            await counter.leave()
+            await gate.release()
+        }
+
+        await start.value
+        await stop.value
+        let maximumActive = await counter.maximum()
+        XCTAssertEqual(maximumActive, 1)
+    }
+
+    func testTransportProbeFailureIsDistinctFromEndpointFailure() {
+        XCTAssertTrue(CellularHandoffPolicy.shouldValidateEmbeddedTransportAfterProbe(.proxyUnavailable))
+        XCTAssertTrue(CellularHandoffPolicy.shouldValidateEmbeddedTransportAfterProbe(.proxyAuthenticationFailed))
+        XCTAssertTrue(CellularHandoffPolicy.shouldValidateEmbeddedTransportAfterProbe(.transportFailure))
+        XCTAssertFalse(CellularHandoffPolicy.shouldValidateEmbeddedTransportAfterProbe(.endpointUnreachable))
+        XCTAssertFalse(CellularHandoffPolicy.shouldValidateEmbeddedTransportAfterProbe(.timedOut))
+        XCTAssertFalse(CellularHandoffPolicy.shouldValidateEmbeddedTransportAfterProbe(.invalidConfiguration))
+        XCTAssertFalse(CellularHandoffPolicy.shouldValidateEmbeddedTransportAfterProbe(.reachable))
+    }
+
     func testOnlyEmbeddedRemotePairingMayProbeOnCellular() {
         XCTAssertTrue(CellularHandoffPolicy.canProbeRetainedTunnel(
             isCellularPath: true,
@@ -207,20 +254,12 @@ final class CellularHandoffPolicyTests: XCTestCase {
         )
     }
 
-    func testFailedRetainedRSDProbeRequiresSuccessfulRecoveryBeforeReadiness() {
+    func testFailedRetainedRSDProbeDistinguishesDeadFromTransientSession() {
         XCTAssertEqual(CellularHandoffPolicy.action(.stale), .recover)
-        XCTAssertTrue(CellularHandoffPolicy.shouldVerifyRetainedTunnelAfterRecovery(
-            canUseCellularTransport: false,
-            retainedProbeAttempted: true,
-            retainedTunnelVerified: false
-        ))
         XCTAssertEqual(CellularHandoffPolicy.action(.alive), .reuse)
         XCTAssertEqual(CellularHandoffPolicy.action(.notAvailable), .reject)
+        XCTAssertEqual(CellularHandoffPolicy.action(.transientFailure), .preserve)
+        XCTAssertNotEqual(CellularHandoffPolicy.action(.transientFailure), .recover)
         XCTAssertNotEqual(CellularHandoffPolicy.action(.notAvailable), .reuse)
-        XCTAssertFalse(CellularHandoffPolicy.shouldVerifyRetainedTunnelAfterRecovery(
-            canUseCellularTransport: true,
-            retainedProbeAttempted: true,
-            retainedTunnelVerified: true
-        ))
     }
 }

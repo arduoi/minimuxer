@@ -3,43 +3,6 @@ import XCTest
 @testable import GatewayFFIDispatcher
 
 final class GatewayFFIDispatcherTests: XCTestCase {
-    func testRetainedRSDRetryOnlyAllowsOneTransientRetryForSameSessionAndConfiguration() {
-        let identity = GatewayTunnelIdentity(
-            endpointIP: "100.64.0.12",
-            remotePairingPort: 49152,
-            connectionConfigurationGeneration: 7,
-            pairingConfigurationGeneration: 3
-        )
-        var budget = RetainedTunnelProbeRetryBudget(sessionID: 2, identity: identity)
-
-        XCTAssertTrue(RetainedRSDProbeRetryPolicy.isTransientTransportError(
-            code: 1,
-            message: "NetworkUnreachable, error: network path changing"
-        ))
-        XCTAssertTrue(RetainedRSDProbeRetryPolicy.isTransientTransportError(code: 109, message: "Operation Timeout"))
-        XCTAssertFalse(RetainedRSDProbeRetryPolicy.isTransientTransportError(code: 13, message: "unexpected response"))
-        XCTAssertTrue(RetainedRSDProbeRetryPolicy.isDefinitivelyClosedAdapter(
-            message: "NetworkUnreachable, error: adapter closed"
-        ))
-        XCTAssertFalse(RetainedRSDProbeRetryPolicy.isTransientTransportError(
-            code: 1,
-            message: "NetworkUnreachable, error: adapter closed"
-        ))
-
-        XCTAssertFalse(budget.consumeRetry(sessionID: 3, identity: identity))
-        XCTAssertFalse(budget.consumeRetry(
-            sessionID: 2,
-            identity: GatewayTunnelIdentity(
-                endpointIP: "100.64.0.13",
-                remotePairingPort: 49152,
-                connectionConfigurationGeneration: 7,
-                pairingConfigurationGeneration: 3
-            )
-        ))
-        XCTAssertTrue(budget.consumeRetry(sessionID: 2, identity: identity))
-        XCTAssertFalse(budget.consumeRetry(sessionID: 2, identity: identity))
-    }
-
     func testTunnelIdentityRequiresSameEndpointAndPairingConfiguration() {
         let established = GatewayTunnelIdentity(
             endpointIP: "100.64.0.12",

@@ -26,6 +26,7 @@ final internal class NetworkObserverService: NetworkObserverAPI, @unchecked Send
     private let monitorLock = NSLock()
     private let queue = DispatchQueue(label: "net.monitor")
     private let state = State()
+    private let lifecycleGate = AsyncLifecycleGate()
 
     init(
         connectionManager: DeviceConnectionManager,
@@ -48,9 +49,11 @@ final internal class NetworkObserverService: NetworkObserverAPI, @unchecked Send
 
     @discardableResult
     func start() async -> Bool {
+        await lifecycleGate.acquire()
         let alreadyStarted = await state.with { $0.started }
         guard !alreadyStarted else {
             verboseLog("[minimuxer] [net] monitor already started")
+            await lifecycleGate.release()
             return false
         }
 
@@ -80,6 +83,7 @@ final internal class NetworkObserverService: NetworkObserverAPI, @unchecked Send
             }
         }
         await state.with { $0.observationTask = task }
+        await lifecycleGate.release()
 
         return true
     }
@@ -105,10 +109,6 @@ final internal class NetworkObserverService: NetworkObserverAPI, @unchecked Send
             && !currentPath.usesInterfaceType(.wifi)
         let ifacesChanged = await manager.refresh(isCellularPath: isCellularPath)
         
-        guard ifacesChanged else {
-            return
-        }
-        
         let connectionMode = await manager.getPreferredConnectionMode()
         switch connectionMode {
             case .notConfigured:
@@ -116,6 +116,7 @@ final internal class NetworkObserverService: NetworkObserverAPI, @unchecked Send
                 return
                 
             case .localVPN:
+                guard ifacesChanged else { return }
                 verboseLog("[minimuxer] [net] retrive the first uTun vpn interface info")
                 if let info = await manager.vpnIface {
                     verboseLog("""
@@ -154,6 +155,20 @@ final internal class NetworkObserverService: NetworkObserverAPI, @unchecked Send
                 }
             
             case .remoteServer:
+                if await manager.isEmbeddedTailscaleTransportEnabled() {
+                    // The configured tailnet endpoint is stable. Keep it present
+                    // across route changes; the readiness callback below performs
+                    // the single live endpoint/RSD probe for this path event.
+                    if let remoteIp = await manager.remoteServerIp {
+                        await self.endpoint.update(remoteIp)
+                        self.proxyServer.notifyDeviceAttached(tunnelPeerIp: remoteIp)
+                    } else {
+                        await self.endpoint.clear()
+                        self.proxyServer.notifyDeviceDetached()
+                    }
+                    return
+                }
+                guard ifacesChanged else { return }
                 let isReachable = await manager.isRemoteServerIpReachable
                 let preservation = await manager.endpointPreservationDiagnostics()
                 let action = CellularHandoffPolicy.remoteEndpointRefreshAction(
@@ -191,6 +206,7 @@ final internal class NetworkObserverService: NetworkObserverAPI, @unchecked Send
     
     @discardableResult
     func stop() async -> Bool {
+        await lifecycleGate.acquire()
         let (isStarted, observationTask) = await state.with { state -> (Bool, Task<Void, Never>?) in
             guard state.started else { return (false, nil) }
             state.started = false
@@ -200,6 +216,7 @@ final internal class NetworkObserverService: NetworkObserverAPI, @unchecked Send
         }
         guard isStarted else {
             verboseLog("[minimuxer] [net] monitor already stopped")
+            await lifecycleGate.release()
             return false
         }
 
@@ -208,8 +225,9 @@ final internal class NetworkObserverService: NetworkObserverAPI, @unchecked Send
         monitor.cancel()
         observationTask?.cancel()
         await observationTask?.value
-        
+
         verboseLog("[minimuxer] [net] monitor stopped")
+        await lifecycleGate.release()
         return true
     }
     

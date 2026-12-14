@@ -34,32 +34,10 @@ extension String {
     }
 }
 
-private struct RetainedRSDProbeRetryToken: Equatable, Sendable {
-    let sessionID: UInt64
-    let identity: GatewayTunnelIdentity
-    let configuration: GatewayConnectionConfigurationSnapshot
-}
-
-private struct PendingRetainedRSDProbeRetry: Sendable {
-    let token: RetainedRSDProbeRetryToken
-    var budget: RetainedTunnelProbeRetryBudget
-    var retryInFlight = false
-}
-
-private enum RetainedRSDProbeAttempt: Sendable {
-    case finished(RetainedRPPairingTunnelProbeResult)
-    case retry(RetainedRSDProbeRetryToken)
-}
-
-private enum RetainedRSDProbeError: Error {
-    case transientTransport(code: Int32, message: String)
-    case closedAdapter(String)
-    case invalidResponse(String)
-}
-
 public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI, @unchecked Sendable {
     public static let shared = IdeviceGateway()
     public let requiresUsbmuxd: Bool = false
+    private static let retainedRSDProbeTimeoutMs: UInt32 = 5_000
     var lastError: Error? = nil
 
     private func getRustPlistString(_ node: plist_t) -> String? {
@@ -100,12 +78,14 @@ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI, @uncheck
     private var adapter: OpaquePointer? = nil
     private var handshake: OpaquePointer? = nil
     private let ffiDispatcher = GatewayFFIDispatcher(label: "org.sidestore.IdeviceGateway.FFI")
+    // Pairing can wait for user input or an incoming TCP connection; keep it off
+    // the serialized executor that owns the live device FFI handles.
+    private let pairingFFIDispatcher = GatewayFFIDispatcher(label: "org.sidestore.IdeviceGateway.PairingFFI")
     private var pairingConfigurationGeneration: UInt64 = 0
     private var cachedTunnelIdentity: GatewayTunnelIdentity?
     private var nextTunnelSessionID: UInt64 = 0
     private var activeTunnelSessionID: UInt64?
     private var cellularHandoffSessionID: UInt64?
-    private var pendingRetainedRSDProbeRetry: PendingRetainedRSDProbeRetry?
 
     public override init() {
         try! super.init()
@@ -154,7 +134,6 @@ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI, @uncheck
         cachedTunnelIdentity = nil
         activeTunnelSessionID = nil
         cellularHandoffSessionID = nil
-        pendingRetainedRSDProbeRetry = nil
 
         if let oldHandshake {
             rsd_handshake_free(oldHandshake)
@@ -234,218 +213,53 @@ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI, @uncheck
         return cachedTunnelIdentityMatches(configuration: configuration)
     }
 
-    /// Performs a fresh Lockdown/RSD request directly over the cached adapter.
-    /// This deliberately does not call `ensureRPConnection()` or retry with a
-    /// new Remote Pairing/TLS-PSK session.
-    private func syncGetLockdownValueOnCurrentTunnel(
-        key: String,
-        configuration: GatewayConnectionConfigurationSnapshot
-    ) throws -> String {
-        try verifyInitialized()
-        try requireCurrentConnectionConfiguration(configuration)
-        guard pairingFileType == .rppairing,
-              let adapter,
-              let handshake else {
-            throw IdeviceGatewayError(.noConnection, reason: "No cached Remote Pairing tunnel")
-        }
-
-        var client: OpaquePointer?
-        if let error = lockdownd_connect_rsd(adapter, handshake, &client) {
-            let code = error.pointee.code
-            let message = getErrorMessage(from: error)
-            safeFreeError(error)
-            if RetainedRSDProbeRetryPolicy.isDefinitivelyClosedAdapter(message: message) {
-                throw RetainedRSDProbeError.closedAdapter(message)
-            }
-            if RetainedRSDProbeRetryPolicy.isTransientTransportError(code: code, message: message) {
-                throw RetainedRSDProbeError.transientTransport(code: code, message: message)
-            }
-            throw RetainedRSDProbeError.invalidResponse(
-                "Cached RSD service connect failed (code \(code)): \(message)"
-            )
-        }
-        guard let client else {
-            throw RetainedRSDProbeError.transientTransport(
-                code: 1,
-                message: "Cached RSD service client was nil"
-            )
-        }
-        defer { lockdownd_client_free(client) }
-
-        var value: plist_t?
-        if let error = lockdownd_get_value(client, key, nil, &value) {
-            let code = error.pointee.code
-            let message = getErrorMessage(from: error)
-            safeFreeError(error)
-            if RetainedRSDProbeRetryPolicy.isDefinitivelyClosedAdapter(message: message) {
-                throw RetainedRSDProbeError.closedAdapter(message)
-            }
-            if RetainedRSDProbeRetryPolicy.isTransientTransportError(code: code, message: message) {
-                throw RetainedRSDProbeError.transientTransport(code: code, message: message)
-            }
-            throw RetainedRSDProbeError.invalidResponse(
-                "Cached RSD request failed (code \(code)): \(message)"
-            )
-        }
-        guard let value else {
-            throw RetainedRSDProbeError.invalidResponse("Cached RSD request returned no value")
-        }
-        defer { safeFreePlist(value) }
-        try requireCurrentConnectionConfiguration(configuration)
-        guard let result = getRustPlistString(value) else {
-            throw RetainedRSDProbeError.invalidResponse("Cached RSD value was not a string")
-        }
-        return result
-    }
-
-    private func retainedProbeTokenMatches(_ token: RetainedRSDProbeRetryToken) -> Bool {
-        guard activeTunnelSessionID == token.sessionID,
-              cachedTunnelIdentity == token.identity,
-              isCurrentConnectionConfiguration(token.configuration),
-              cachedTunnelIdentityMatches(configuration: token.configuration),
-              let endpointIP = token.configuration.endpointIP else {
-            return false
-        }
-        return syncHasRetainedRPPairingTunnel(
-            endpointIP: endpointIP,
-            remotePairingPort: token.configuration.port,
-            configuration: token.configuration
-        )
-    }
-
     private func syncProbeRetainedRPPairingTunnel(
         endpointIP: String,
         remotePairingPort: UInt16,
         configuration: GatewayConnectionConfigurationSnapshot
-    ) -> RetainedRSDProbeAttempt {
-        // A separate async call owns the one delayed recheck. Do not start a
-        // second RSD operation while that same session is waiting for the path.
-        guard pendingRetainedRSDProbeRetry == nil else {
-            return .finished(.notAvailable)
-        }
+    ) -> RetainedRPPairingTunnelProbeResult {
         guard syncHasRetainedRPPairingTunnel(
             endpointIP: endpointIP,
             remotePairingPort: remotePairingPort,
             configuration: configuration
         ),
               let sessionID = activeTunnelSessionID,
-              let identity = cachedTunnelIdentity else {
-            return .finished(.notAvailable)
-        }
-        let token = RetainedRSDProbeRetryToken(
-            sessionID: sessionID,
-            identity: identity,
-            configuration: configuration
-        )
-
-        do {
-            let uniqueDeviceID = try syncGetLockdownValueOnCurrentTunnel(
-                key: "UniqueDeviceID",
-                configuration: configuration
-            )
-            guard !uniqueDeviceID.isEmpty else {
-                throw RetainedRSDProbeError.invalidResponse("Cached RSD returned an empty device identity")
-            }
-            guard retainedProbeTokenMatches(token) else {
-                debugLog("[IdeviceGateway] retained RSD probe discarded after connection configuration changed")
-                return .finished(.notAvailable)
-            }
-            cellularHandoffSessionID = sessionID
-            debugLog("[IdeviceGateway] fresh RSD probe succeeded through retained CDTunnel (session=\(sessionID))")
-            return .finished(.alive)
-        } catch let error as RetainedRSDProbeError {
-            guard retainedProbeTokenMatches(token) else {
-                return .finished(.notAvailable)
-            }
-            switch error {
-            case .transientTransport(let code, let message):
-                pendingRetainedRSDProbeRetry = PendingRetainedRSDProbeRetry(
-                    token: token,
-                    budget: RetainedTunnelProbeRetryBudget(sessionID: sessionID, identity: identity)
-                )
-                let settleDelaySeconds = RetainedRSDProbeRetryPolicy.pathSettleDelayNanoseconds / 1_000_000_000
-                debugLog("[IdeviceGateway] retained RSD probe timed out or lost transport (code \(code): \(message)); retaining session \(sessionID) for one recheck after \(settleDelaySeconds)s path settling")
-                return .retry(token)
-            case .closedAdapter(let message):
-                debugLog("[IdeviceGateway] retained RSD probe found a definitively closed adapter (session=\(sessionID)): \(message); releasing stale handles without a path-settle retry")
-                releaseConnectionHandles()
-                return .finished(.stale)
-            case .invalidResponse(let message):
-                debugLog("[IdeviceGateway] retained RSD probe returned an invalid response (session=\(sessionID)): \(message); releasing stale handles")
-                releaseConnectionHandles()
-                return .finished(.stale)
-            }
-        } catch {
-            guard retainedProbeTokenMatches(token) else {
-                return .finished(.notAvailable)
-            }
-            debugLog("[IdeviceGateway] retained RSD probe failed through session \(sessionID) (\(error.localizedDescription)); releasing stale handles")
-            releaseConnectionHandles()
-            return .finished(.stale)
-        }
-    }
-
-    private func syncRetryRetainedRPPairingTunnel(
-        _ token: RetainedRSDProbeRetryToken
-    ) -> RetainedRPPairingTunnelProbeResult {
-        guard var pending = pendingRetainedRSDProbeRetry,
-              pending.token == token,
-              !pending.retryInFlight,
-              retainedProbeTokenMatches(token),
-              pending.budget.consumeRetry(sessionID: token.sessionID, identity: token.identity) else {
+              let adapter,
+              let handshake else {
             return .notAvailable
         }
-        pending.retryInFlight = true
-        pendingRetainedRSDProbeRetry = pending
 
-        do {
-            let uniqueDeviceID = try syncGetLockdownValueOnCurrentTunnel(
-                key: "UniqueDeviceID",
-                configuration: token.configuration
-            )
-            guard !uniqueDeviceID.isEmpty else {
-                throw RetainedRSDProbeError.invalidResponse("Cached RSD returned an empty device identity")
-            }
-            guard retainedProbeTokenMatches(token) else {
-                pendingRetainedRSDProbeRetry = nil
-                return .notAvailable
-            }
-            cellularHandoffSessionID = token.sessionID
-            pendingRetainedRSDProbeRetry = nil
-            debugLog("[IdeviceGateway] bounded retained RSD recheck succeeded through CDTunnel (session=\(token.sessionID))")
+        let result = lockdownd_probe_retained_rsd(
+            adapter,
+            handshake,
+            Self.retainedRSDProbeTimeoutMs
+        )
+        guard isCurrentConnectionConfiguration(configuration),
+              cachedTunnelIdentityMatches(configuration: configuration) else {
+            debugLog("[IdeviceGateway] discarded retained RSD probe after connection configuration changed")
+            return .notAvailable
+        }
+
+        switch result {
+        case IDEVICE_RETAINED_RSD_PROBE_ALIVE:
+            cellularHandoffSessionID = sessionID
+            debugLog("[IdeviceGateway] fresh RSD probe succeeded through retained CDTunnel (session=\(sessionID))")
             return .alive
-        } catch let error as RetainedRSDProbeError {
-            guard retainedProbeTokenMatches(token) else {
-                pendingRetainedRSDProbeRetry = nil
-                return .notAvailable
-            }
-            switch error {
-            case .closedAdapter(let message):
-                debugLog("[IdeviceGateway] bounded retained RSD recheck found a definitively closed adapter through session \(token.sessionID) (\(message)); releasing stale handles")
-            case .transientTransport(let code, let message):
-                debugLog("[IdeviceGateway] bounded retained RSD recheck still failed transiently through session \(token.sessionID) (code \(code): \(message)); releasing stale handles after the single retry")
-            case .invalidResponse(let message):
-                debugLog("[IdeviceGateway] bounded retained RSD recheck returned an invalid response through session \(token.sessionID) (\(message)); releasing stale handles")
-            }
+        case IDEVICE_RETAINED_RSD_PROBE_CLOSED:
+            debugLog("[IdeviceGateway] retained CDTunnel is definitively closed (session=\(sessionID)); releasing stale handles")
             releaseConnectionHandles()
             return .stale
-        } catch {
-            guard retainedProbeTokenMatches(token) else {
-                pendingRetainedRSDProbeRetry = nil
-                return .notAvailable
-            }
-            debugLog("[IdeviceGateway] bounded retained RSD recheck failed through session \(token.sessionID) (\(error.localizedDescription)); releasing stale handles")
+        case IDEVICE_RETAINED_RSD_PROBE_TRANSIENT:
+            debugLog("[IdeviceGateway] retained RSD probe timed out or lost transport (session=\(sessionID)); keeping handles for a later path/refresh retry")
+            return .transientFailure
+        case IDEVICE_RETAINED_RSD_PROBE_INVALID_RESPONSE:
+            debugLog("[IdeviceGateway] retained RSD probe returned an invalid device identity (session=\(sessionID)); releasing stale handles")
             releaseConnectionHandles()
             return .stale
+        default:
+            debugLog("[IdeviceGateway] retained RSD probe returned an invalid result code (session=\(sessionID)); keeping handles intact")
+            return .transientFailure
         }
-    }
-
-    private func cancelRetainedRSDProbeRetry(_ token: RetainedRSDProbeRetryToken) {
-        guard pendingRetainedRSDProbeRetry?.token == token,
-              pendingRetainedRSDProbeRetry?.retryInFlight == false else {
-            return
-        }
-        pendingRetainedRSDProbeRetry = nil
     }
 
     public func hasRetainedRPPairingTunnel(endpointIP: String, remotePairingPort: UInt16) async -> Bool {
@@ -468,44 +282,17 @@ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI, @uncheck
         remotePairingPort: UInt16
     ) async -> RetainedRPPairingTunnelProbeResult {
         let configuration = connectionConfigurationSnapshot(for: .rppairing)
-        let attempt: RetainedRSDProbeAttempt
         do {
-            attempt = try await ffiDispatcher.perform {
-                return self.syncProbeRetainedRPPairingTunnel(
+            return try await ffiDispatcher.perform {
+                self.syncProbeRetainedRPPairingTunnel(
                     endpointIP: endpointIP,
                     remotePairingPort: remotePairingPort,
                     configuration: configuration
                 )
             }
         } catch {
-            debugLog("[IdeviceGateway] retained RSD probe could not be dispatched")
-            return .notAvailable
-        }
-
-        guard case .retry(let token) = attempt else {
-            if case .finished(let result) = attempt { return result }
-            return .notAvailable
-        }
-
-        do {
-            try await Task.sleep(nanoseconds: RetainedRSDProbeRetryPolicy.pathSettleDelayNanoseconds)
-        } catch {
-            _ = try? await ffiDispatcher.perform {
-                self.cancelRetainedRSDProbeRetry(token)
-            }
-            return .notAvailable
-        }
-
-        do {
-            return try await ffiDispatcher.perform {
-                self.syncRetryRetainedRPPairingTunnel(token)
-            }
-        } catch {
-            _ = try? await ffiDispatcher.perform {
-                self.cancelRetainedRSDProbeRetry(token)
-            }
-            debugLog("[IdeviceGateway] bounded retained RSD recheck could not be dispatched")
-            return .notAvailable
+            debugLog("[IdeviceGateway] retained RSD probe could not be dispatched; preserving current handles")
+            return .transientFailure
         }
     }
 
@@ -631,37 +418,63 @@ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI, @uncheck
     }
 
     public override func testDeviceConnection(ip: String, port: UInt16, timeoutMs: Int) -> Bool {
+        probeDeviceConnection(ip: ip, port: port, timeoutMs: timeoutMs).isReachable
+    }
+
+    public func probeDeviceConnection(
+        ip: String,
+        port: UInt16,
+        timeoutMs: Int
+    ) -> DeviceConnectionProbeResult {
         let configuration = connectionConfigurationSnapshot(for: .rppairing)
         guard let proxy = configuration.socks5ProxyConfiguration else {
-            let result = super.testDeviceConnection(ip: ip, port: port, timeoutMs: timeoutMs)
-            return isCurrentConnectionConfiguration(configuration) && result
+            let reachable = super.testDeviceConnection(ip: ip, port: port, timeoutMs: timeoutMs)
+            guard isCurrentConnectionConfiguration(configuration) else { return .transportFailure }
+            return reachable ? .reachable : .endpointUnreachable
         }
-        var error: UnsafeMutablePointer<IdeviceFfiError>?
+
+        let timeout = UInt32(clamping: max(1, timeoutMs))
+        var probeResult = IDEVICE_SOCKS5_PROBE_INVALID_ARGUMENT
         do {
             try withSockaddr(ip: ip, port: port) { sockaddrPtr, sockaddrLen in
                 proxy.address.withCString { proxyAddress in
                     proxy.username.withCString { proxyUsername in
                         proxy.password.withCString { proxyPassword in
-                            error = idevice_tcp_probe_via_socks5(
+                            probeResult = idevice_tcp_probe_via_socks5_with_timeout(
                                 sockaddrPtr,
                                 sockaddrLen,
                                 proxyAddress,
                                 proxy.port,
                                 proxyUsername,
-                                proxyPassword
+                                proxyPassword,
+                                timeout
                             )
                         }
                     }
                 }
             }
         } catch {
-            debugLog("[IdeviceGateway] SOCKS5 connectivity probe failed: \(error.localizedDescription)")
-            return false
+            debugLog("[IdeviceGateway] SOCKS5 connectivity probe rejected an invalid target")
+            return .invalidConfiguration
         }
-        guard let error else { return isCurrentConnectionConfiguration(configuration) }
-        debugLog("[IdeviceGateway] SOCKS5 connectivity probe failed: \(getErrorMessage(from: error))")
-        safeFreeError(error)
-        return false
+        guard isCurrentConnectionConfiguration(configuration) else { return .transportFailure }
+
+        switch probeResult {
+        case IDEVICE_SOCKS5_PROBE_REACHABLE:
+            return .reachable
+        case IDEVICE_SOCKS5_PROBE_ENDPOINT_UNREACHABLE:
+            return .endpointUnreachable
+        case IDEVICE_SOCKS5_PROBE_PROXY_UNAVAILABLE:
+            return .proxyUnavailable
+        case IDEVICE_SOCKS5_PROBE_PROXY_AUTH_FAILED:
+            return .proxyAuthenticationFailed
+        case IDEVICE_SOCKS5_PROBE_TIMED_OUT:
+            return .timedOut
+        case IDEVICE_SOCKS5_PROBE_INVALID_ARGUMENT:
+            return .invalidConfiguration
+        default:
+            return .transportFailure
+        }
     }
 
     private func freeUnpublishedConnectionHandles(
@@ -2480,7 +2293,6 @@ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI, @uncheck
                 guard let pin = pin, let context = context else { return }
                 let ctxObj = Unmanaged<PinContext>.fromOpaque(context).takeUnretainedValue()
                 let pinStr = String(cString: pin)
-                verboseLog("[IdeviceGateway] startWirelessPair() received pin: \(pinStr)")
                 ctxObj.callback(pinStr)
             },
             pinContextPtr,
@@ -2576,7 +2388,7 @@ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI, @uncheck
         hostModel: String,
         outPath: String,
         resolveFileName: ((String, String) -> String)?,
-        onRequestPin: @escaping (@escaping (String) -> Void) -> Void
+        onRequestPin: @escaping (@escaping (String?) -> Void) -> Void
     ) throws -> PairedDeviceRecord {
         debugLog("[IdeviceGateway] triggerWirelessPair() called, targetIp: \(targetIp), targetPort: \(targetPort), hostName: \(hostName), hostModel: \(hostModel), outPath: \(outPath)")
         
@@ -2589,14 +2401,78 @@ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI, @uncheck
         }
 
         class PinContext {
-            let onRequestPin: (@escaping (String) -> Void) -> Void
-            init(_ onRequestPin: @escaping (@escaping (String) -> Void) -> Void) {
+            let onRequestPin: (@escaping (String?) -> Void) -> Void
+            private let lock = NSLock()
+            private var enteredPin: String?
+            private var rustOwnedCString: UnsafeMutablePointer<CChar>?
+            private var hasClosed = false
+            private var waitTimedOut = false
+
+            init(_ onRequestPin: @escaping (@escaping (String?) -> Void) -> Void) {
                 self.onRequestPin = onRequestPin
+            }
+
+            func setEnteredPin(_ pin: String?) {
+                lock.lock()
+                defer { lock.unlock() }
+                guard !hasClosed else { return }
+                enteredPin = pin
+            }
+
+            func getEnteredPin() -> String? {
+                lock.lock()
+                defer { lock.unlock() }
+                return enteredPin
+            }
+
+            func markTimedOut() {
+                lock.lock()
+                waitTimedOut = true
+                lock.unlock()
+            }
+
+            func didTimeOut() -> Bool {
+                lock.lock()
+                defer { lock.unlock() }
+                return waitTimedOut
+            }
+
+            // Rust copies the returned C string synchronously. Keep this Swift
+            // allocation alive through the outer FFI call, then free it here.
+            func cStringForRust(_ pin: String) -> UnsafePointer<CChar>? {
+                lock.lock()
+                defer { lock.unlock() }
+                if let rustOwnedCString {
+                    free(rustOwnedCString)
+                    self.rustOwnedCString = nil
+                }
+                guard let pointer = strdup(pin) else { return nil }
+                rustOwnedCString = pointer
+                return UnsafePointer(pointer)
+            }
+
+            func closeAndReleasePIN() {
+                lock.lock()
+                hasClosed = true
+                enteredPin = nil
+                let pointer = rustOwnedCString
+                rustOwnedCString = nil
+                lock.unlock()
+                if let pointer { free(pointer) }
+            }
+
+            deinit {
+                if let rustOwnedCString {
+                    free(rustOwnedCString)
+                }
             }
         }
         let pinContextObj = PinContext(onRequestPin)
         let pinContextPtr = Unmanaged.passRetained(pinContextObj).toOpaque()
-        defer { Unmanaged<PinContext>.fromOpaque(pinContextPtr).release() }
+        defer {
+            pinContextObj.closeAndReleasePIN()
+            Unmanaged<PinContext>.fromOpaque(pinContextPtr).release()
+        }
 
         var err: UnsafeMutablePointer<IdeviceFfiError>? = nil
         var peerDevicePtr: UnsafeMutablePointer<RpPairingPeerDeviceC>? = nil
@@ -2613,19 +2489,22 @@ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI, @uncheck
                         guard let context = context else { return nil }
                         let ctxObj = Unmanaged<PinContext>.fromOpaque(context).takeUnretainedValue()
                         let sema = DispatchSemaphore(value: 0)
-                        var enteredPin: String? = nil
                         debugLog("[IdeviceGateway] pin_callback invoked, requesting PIN from user UI...")
                         ctxObj.onRequestPin { pin in
-                            debugLog("[IdeviceGateway] pin_callback received user entered PIN: '\(pin)'")
-                            enteredPin = pin
+                            ctxObj.setEnteredPin(pin)
                             sema.signal()
                         }
                         let waitResult = sema.wait(timeout: .now() + 60.0)
                         if waitResult == .timedOut {
-                            debugLog("[IdeviceGateway] pin_callback timed out waiting for user input")
+                            ctxObj.markTimedOut()
+                            debugLog("[IdeviceGateway] PIN callback timed out waiting for user input")
                         }
-                        guard let pinStr = enteredPin, let p = strdup(pinStr) else { return nil }
-                        return UnsafePointer(p)
+                        guard waitResult == .success,
+                              let pinStr = ctxObj.getEnteredPin(),
+                              let pinCString = ctxObj.cStringForRust(pinStr) else {
+                            return nil
+                        }
+                        return pinCString
                     },
                     pinContextPtr,
                     &peerDevicePtr
@@ -2634,10 +2513,12 @@ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI, @uncheck
         }
 
         if let err = err {
-            let msg = err.pointee.message != nil ? String(cString: err.pointee.message!) : "Pairing failed"
-            debugLog("[IdeviceGateway] triggerWirelessPair() pairing failed: \(msg)")
+            let message = pinContextObj.didTimeOut()
+                ? "Pairing PIN prompt timed out"
+                : (err.pointee.message != nil ? String(cString: err.pointee.message!) : "Pairing failed")
+            debugLog("[IdeviceGateway] triggerWirelessPair() pairing failed: \(message)")
             defer { idevice_error_free(err) }
-            throw IdeviceGatewayError(.serviceError, reason: msg)
+            throw IdeviceGatewayError(.serviceError, reason: message)
         }
 
         var peerName = hostName
@@ -2967,7 +2848,7 @@ extension IdeviceGateway {
         onReady: @escaping @Sendable (String, UInt16, [String: String]) -> Void,
         onPin: @escaping @Sendable (String) -> Void
     ) async throws -> PairedDeviceRecord {
-        try await ffiDispatcher.perform {
+        try await pairingFFIDispatcher.perform {
             try self.syncStartWirelessPair(
                 hostName: hostName,
                 hostModel: hostModel,
@@ -2986,9 +2867,9 @@ extension IdeviceGateway {
         hostModel: String,
         outPath: String,
         resolveFileName: (@Sendable (String, String) -> String)?,
-        onRequestPin: @escaping @Sendable (@escaping @Sendable (String) -> Void) -> Void
+        onRequestPin: @escaping @Sendable (@escaping @Sendable (String?) -> Void) -> Void
     ) async throws -> PairedDeviceRecord {
-        try await ffiDispatcher.perform {
+        try await pairingFFIDispatcher.perform {
             try self.syncTriggerWirelessPair(
                 targetIp: targetIp,
                 targetPort: targetPort,

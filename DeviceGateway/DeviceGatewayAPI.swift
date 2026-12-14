@@ -58,13 +58,30 @@ package struct GatewayConnectionConfigurationSnapshot: Sendable, Equatable {
     }
 }
 
+/// Outcome of an endpoint probe. A refused endpoint is distinct from a dead
+/// local SOCKS5 proxy, authentication failure, timeout, or transient transport error.
+public enum DeviceConnectionProbeResult: Sendable, Equatable {
+    case reachable
+    case endpointUnreachable
+    case proxyUnavailable
+    case proxyAuthenticationFailed
+    case timedOut
+    case transportFailure
+    case invalidConfiguration
+
+    public var isReachable: Bool {
+        self == .reachable
+    }
+}
+
 /// Result of a fresh RSD request made only through the already-cached
-/// Remote Pairing CDTunnel. `stale` means a matching cached tunnel existed,
-/// but the live request failed and its handles have been released.
+/// Remote Pairing CDTunnel. `stale` denotes a definitively closed adapter or
+/// invalid RSD response whose handles were released; transient failures retain it.
 public enum RetainedRPPairingTunnelProbeResult: Sendable, Equatable {
     case notAvailable
     case alive
     case stale
+    case transientFailure
 }
 
 public protocol DeviceGatewayAPI: AnyObject, Sendable {
@@ -81,6 +98,7 @@ public protocol DeviceGatewayAPI: AnyObject, Sendable {
     func setDeviceEndpointIp(_ ip: String?)
     func setSocks5Proxy(_ configuration: Socks5ProxyConfiguration?)
     func testDeviceConnection(ip: String, port: UInt16, timeoutMs: Int) -> Bool
+    func probeDeviceConnection(ip: String, port: UInt16, timeoutMs: Int) -> DeviceConnectionProbeResult
     func hasRetainedRPPairingTunnel(endpointIP: String, remotePairingPort: UInt16) async -> Bool
     func probeRetainedRPPairingTunnel(endpointIP: String, remotePairingPort: UInt16) async -> RetainedRPPairingTunnelProbeResult
     func setLogging(_ enabled: Bool)
@@ -123,7 +141,7 @@ public protocol DeviceGatewayAPI: AnyObject, Sendable {
         hostModel: String,
         outPath: String,
         resolveFileName: (@Sendable (String, String) -> String)?,
-        onRequestPin: @escaping @Sendable (@escaping @Sendable (String) -> Void) -> Void
+        onRequestPin: @escaping @Sendable (@escaping @Sendable (String?) -> Void) -> Void
     ) async throws -> PairedDeviceRecord
 
     func afcListDirectory(bundleId: String, path: String) async throws -> [String]
@@ -139,6 +157,14 @@ public extension DeviceGatewayAPI {
     // Active service port for the currently loaded pairing file mode
     var servicePort: UInt16 {
         getPort(for: pairingFileType)
+    }
+
+    /// Default gateways expose endpoint reachability as a Boolean. Backends
+    /// with a separate proxy path can return the more precise transport result.
+    func probeDeviceConnection(ip: String, port: UInt16, timeoutMs: Int) -> DeviceConnectionProbeResult {
+        testDeviceConnection(ip: ip, port: port, timeoutMs: timeoutMs)
+            ? .reachable
+            : .endpointUnreachable
     }
 
     /// Gate cellular handoff to gateways which can prove the exact cached

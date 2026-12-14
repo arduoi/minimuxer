@@ -1520,7 +1520,7 @@ extension LibimobiledeviceGateway {
         hostModel: String,
         outPath: String,
         resolveFileName: (@Sendable (String, String) -> String)?,
-        onRequestPin: @escaping @Sendable (@escaping @Sendable (String) -> Void) -> Void
+        onRequestPin: @escaping @Sendable (@escaping @Sendable (String?) -> Void) -> Void
     ) async throws -> PairedDeviceRecord {
         throw LibimobiledeviceGatewayError(.unsupportedOperation, reason: "triggerWirelessPair (RemotePairing is not supported on pure Lockdown gateway)")
     }

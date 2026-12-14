@@ -54,6 +54,8 @@ public struct ConnectionConfigBinding: Sendable {
     public let getOverrideTunnelPeerIp: @Sendable () -> String
     public let getRemoteServerIp: @Sendable () -> String
     public let isEmbeddedTailscaleTransport: @Sendable () -> Bool
+    public let prepareForEmbeddedTransportReadiness: (@Sendable () async throws -> Bool)?
+    public let embeddedTransportPathDidChange: @Sendable () async -> Void
     public let resolveServicePort: (@Sendable (ServicePort) async -> ServicePort)?
 
     public init(
@@ -68,6 +70,8 @@ public struct ConnectionConfigBinding: Sendable {
         setOverrideTunnelPeerReachable: @escaping @Sendable (Bool) -> Void,
         getConnectionMode: @escaping @Sendable () -> DeviceConnectionMode,
         isEmbeddedTailscaleTransport: @escaping @Sendable () -> Bool = { false },
+        prepareForEmbeddedTransportReadiness: (@Sendable () async throws -> Bool)? = nil,
+        embeddedTransportPathDidChange: @escaping @Sendable () async -> Void = {},
         resolveServicePort: (@Sendable (ServicePort) async -> ServicePort)? = { servicePort in
             ServicePort(protocolType: servicePort.protocolType, port: servicePort.protocolType.defaultPort)
         }
@@ -83,6 +87,8 @@ public struct ConnectionConfigBinding: Sendable {
         self.setOverrideTunnelPeerReachable = setOverrideTunnelPeerReachable
         self.getConnectionMode = getConnectionMode
         self.isEmbeddedTailscaleTransport = isEmbeddedTailscaleTransport
+        self.prepareForEmbeddedTransportReadiness = prepareForEmbeddedTransportReadiness
+        self.embeddedTransportPathDidChange = embeddedTransportPathDidChange
         self.resolveServicePort = resolveServicePort
     }
 }
@@ -97,6 +103,11 @@ public protocol MinimuxerAPI: AnyObject {
     
     func getConnectionMode() async -> DeviceConnectionMode
     func isReady(withNetworkCheck: Bool, withDDIMountCheck: Bool) async -> Result<Bool, MinimuxerError>
+    func isReady(
+        withNetworkCheck: Bool,
+        withDDIMountCheck: Bool,
+        retainedTunnelAlreadyValidated: Bool
+    ) async -> Result<Bool, MinimuxerError>
     func describeError(_ error: MinimuxerError) -> String
     func bindConnectionConfig(_ binding: ConnectionConfigBinding) async
     func setLogging(_ enabled: Bool)
@@ -106,6 +117,7 @@ public protocol MinimuxerAPI: AnyObject {
     func stop() async throws
     func restart() async throws
     func reinitializePairingData(pairingFile: String) async throws
+    func probeRetainedRPPairingTunnel() async -> RetainedRPPairingTunnelProbeResult
     func mountDDI(docsPath: String) async throws -> Bool
     func isDDIMounted() async throws -> Bool
 
@@ -135,6 +147,14 @@ public extension MinimuxerAPI {
     }
     
     func isReady(withNetworkCheck: Bool = true, withDDIMountCheck: Bool = false) async -> Result<Bool, MinimuxerError> {
+        await isReady(withNetworkCheck: withNetworkCheck, withDDIMountCheck: withDDIMountCheck)
+    }
+
+    func isReady(
+        withNetworkCheck: Bool,
+        withDDIMountCheck: Bool,
+        retainedTunnelAlreadyValidated: Bool
+    ) async -> Result<Bool, MinimuxerError> {
         await isReady(withNetworkCheck: withNetworkCheck, withDDIMountCheck: withDDIMountCheck)
     }
 
@@ -449,8 +469,8 @@ public protocol NetworkObserverAPI: AnyObject {
 public protocol WirelessPairAPI: AnyObject {
     var onPinReceived: ((String) -> Void)? { get set }
     var onReadyToPair: ((String, Int) -> Void)? { get set }
-    var onRequestPin: ((@escaping (String) -> Void) -> Void)? { get set }
-    
+    var onRequestPin: ((@escaping (String?) -> Void) -> Void)? { get set }
+
     func start(
         hostName: String,
         hostModel: String,

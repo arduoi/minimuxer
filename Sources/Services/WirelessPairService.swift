@@ -28,7 +28,7 @@ final internal class WirelessPairService: WirelessPairAPI {
     
     var onPinReceived: ((String) -> Void)?
     var onReadyToPair: ((String, Int) -> Void)?
-    var onRequestPin: ((@escaping (String) -> Void) -> Void)?
+    var onRequestPin: ((@escaping (String?) -> Void) -> Void)?
     
     init(deviceProvider: DeviceProvider) {
         self.deviceProvider = deviceProvider
@@ -74,7 +74,6 @@ final internal class WirelessPairService: WirelessPairAPI {
                     },
                     onPin: { [weak self] pinString in
                         guard let self = self else { return }
-                        debugLog("[WirelessPairService] gateway onPin callback (pin='\(pinString)')")
                         Task { @MainActor in
                             self.onPinReceived?(pinString)
                         }

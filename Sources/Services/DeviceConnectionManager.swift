@@ -25,6 +25,8 @@ actor DeviceConnectionManager {
 
     private var interfacesCache: Set<NetInfo> = []
     private var connectionConfigCache: ConnectionConfigBinding?
+    private var connectionConfigurationGeneration: UInt64 = 0
+    private var latestRefreshID: UInt64 = 0
     private var lastConnectionMode: DeviceConnectionMode? = nil
     private var remoteEndpointPreservationDiagnostics = RemoteEndpointPreservationDiagnostics(
         retainedTunnelCheckPerformed: false,
@@ -60,6 +62,7 @@ actor DeviceConnectionManager {
     }
 
     func bindConnectionConfig(_ binding: ConnectionConfigBinding) {
+        connectionConfigurationGeneration &+= 1
         connectionConfigCache = binding
         remoteEndpointPreservationDiagnostics = RemoteEndpointPreservationDiagnostics(
             retainedTunnelCheckPerformed: false,
@@ -90,23 +93,62 @@ actor DeviceConnectionManager {
         remoteEndpointPreservationDiagnostics
     }
 
+    func recordRemoteEndpointReachable() {
+        guard getPreferredConnectionMode() == .remoteServer else { return }
+        isRemoteServerIpReachable = true
+        connectionConfigCache?.setRemoteReachable(true)
+    }
+
+    func prepareForEmbeddedTransportReadiness() async throws -> Bool {
+        guard let prepare = connectionConfigCache?.prepareForEmbeddedTransportReadiness else {
+            return false
+        }
+        return try await prepare()
+    }
+
+    func markEmbeddedTransportNeedsValidation() async {
+        guard connectionConfigCache?.isEmbeddedTailscaleTransport() == true,
+              let pathDidChange = connectionConfigCache?.embeddedTransportPathDidChange else {
+            return
+        }
+        await pathDidChange()
+    }
+
     private func tcpProbe(_ ip: String?, resolveServicePort: Bool = true) async -> Bool {
         guard let ip, !ip.isEmpty else {
             debugLog("[minimuxer] [iface] tcpProbe skipped — IP is nil or empty")
             return false
         }
+        let probeRefreshID = latestRefreshID
+        let probeGeneration = connectionConfigurationGeneration
         let currentProtocol = gateway.pairingFileType
         let currentPort = gateway.servicePort
-        var reachable = gateway.testDeviceConnection(ip: ip, port: currentPort, timeoutMs: deviceProbeTimeout)
+        let probeResult = gateway.probeDeviceConnection(ip: ip, port: currentPort, timeoutMs: deviceProbeTimeout)
+        var reachable = probeResult.isReachable
 
         if !reachable, resolveServicePort, let resolver = connectionConfigCache?.resolveServicePort {
             let current = ServicePort(protocolType: currentProtocol, port: currentPort)
             let resolved = await resolver(current)
+            guard probeRefreshID == latestRefreshID,
+                  probeGeneration == connectionConfigurationGeneration,
+                  gateway.pairingFileType == currentProtocol,
+                  gateway.servicePort == currentPort else {
+                return false
+            }
 
             if resolved.port != currentPort {
-                // retry probe after resolving new target port
-                let newPortReachable = gateway.testDeviceConnection(ip: ip, port: resolved.port, timeoutMs: deviceProbeTimeout)
-                if newPortReachable {
+                let newPortResult = gateway.probeDeviceConnection(
+                    ip: ip,
+                    port: resolved.port,
+                    timeoutMs: deviceProbeTimeout
+                )
+                if newPortResult.isReachable {
+                    guard probeRefreshID == latestRefreshID,
+                  probeGeneration == connectionConfigurationGeneration,
+                          gateway.pairingFileType == currentProtocol,
+                          gateway.servicePort == currentPort else {
+                        return false
+                    }
                     gateway.setPort(resolved.port, for: currentProtocol)
                     reachable = true
                 }
@@ -123,17 +165,32 @@ actor DeviceConnectionManager {
             return false
         }
 
+        let probeRefreshID = latestRefreshID
+        let probeGeneration = connectionConfigurationGeneration
         let currentProtocol = gateway.pairingFileType
         let currentPort = gateway.servicePort
         let resolved = await resolver(ServicePort(protocolType: currentProtocol, port: currentPort))
-        guard resolved.port != currentPort else { return false }
+        guard probeRefreshID == latestRefreshID,
+                  probeGeneration == connectionConfigurationGeneration,
+              gateway.pairingFileType == currentProtocol,
+              gateway.servicePort == currentPort,
+              resolved.port != currentPort else {
+            return false
+        }
 
-        let reachable = gateway.testDeviceConnection(
+        let result = gateway.probeDeviceConnection(
             ip: ip,
             port: resolved.port,
             timeoutMs: deviceProbeTimeout
         )
+        let reachable = result.isReachable
         if reachable {
+            guard probeRefreshID == latestRefreshID,
+                  probeGeneration == connectionConfigurationGeneration,
+                  gateway.pairingFileType == currentProtocol,
+                  gateway.servicePort == currentPort else {
+                return false
+            }
             gateway.setPort(resolved.port, for: currentProtocol)
             debugLog("[minimuxer] [iface] service-port retry reached \(ip):\(resolved.port)")
         }
@@ -142,8 +199,16 @@ actor DeviceConnectionManager {
 
     @discardableResult
     func refresh(quietScan: Bool = false, isCellularPath: Bool = false) async -> Bool {
+        latestRefreshID &+= 1
+        let refreshID = latestRefreshID
+        let refreshGeneration = connectionConfigurationGeneration
         let connectionMode = getPreferredConnectionMode()
-        defer { lastConnectionMode = connectionMode }
+        defer {
+            if refreshID == latestRefreshID,
+               refreshGeneration == connectionConfigurationGeneration {
+                lastConnectionMode = connectionMode
+            }
+        }
 
         switch connectionMode {
             case .notConfigured:
@@ -166,19 +231,26 @@ actor DeviceConnectionManager {
                 let lastOverrideIp = overridePeerIp
                 let lastIsDerivedPeerIpReachable = isDerivedPeerIpReachable
                 let lastIsOverridePeerIpReachable = isOverridePeerIpReachable
-                // set new states
-                interfacesCache = NetworkIfaceScanner.scan(quiet: quietScan)
-                
-                let (resolvedTunnel, candidatePeer, isDerivedReachable) = await resolveLocalVPNTunnel(from: interfacesCache)
+                let currentInterfaces = NetworkIfaceScanner.scan(quiet: quietScan)
+                let (resolvedTunnel, candidatePeer, isDerivedReachable) = await resolveLocalVPNTunnel(from: currentInterfaces)
+                let rawOverrideIp = connectionConfigCache?.getOverrideTunnelPeerIp()
+                let currentOverrideIp = (rawOverrideIp?.isEmpty ?? true) ? nil : rawOverrideIp
+                let isCurrentOverrideReachable = await tcpProbe(currentOverrideIp)
+                guard refreshID == latestRefreshID,
+                      refreshGeneration == connectionConfigurationGeneration,
+                      connectionConfigCache?.getConnectionMode() == connectionMode,
+                      connectionConfigCache?.getOverrideTunnelPeerIp() == rawOverrideIp else {
+                    return false
+                }
+
+                interfacesCache = currentInterfaces
                 vpnIface = resolvedTunnel
                 reportedPeerIp = resolvedTunnel?.linkLayerDestinationIP?.v4?.host
                 derivedPeerIp = candidatePeer?.ip
                 derivedPeerSubnetMask = candidatePeer?.mask
                 isDerivedPeerIpReachable = isDerivedReachable
-
-                let rawOverrideIp = connectionConfigCache?.getOverrideTunnelPeerIp()
-                overridePeerIp = (rawOverrideIp?.isEmpty ?? true) ? nil : rawOverrideIp
-                isOverridePeerIpReachable = await tcpProbe(overridePeerIp)
+                overridePeerIp = currentOverrideIp
+                isOverridePeerIpReachable = isCurrentOverrideReachable
             
                 let isOverrideIpUnchanged = lastOverrideIp == overridePeerIp
                 let isDerivedIpUnchanged = lastDerivedPeer == derivedPeerIp && lastDerivedPeerMask == derivedPeerSubnetMask
@@ -225,6 +297,39 @@ actor DeviceConnectionManager {
                 let rawServerIp = connectionConfigCache?.getRemoteServerIp()
                 let serverIp = (rawServerIp?.isEmpty ?? true) ? nil : rawServerIp
                 let embeddedTailscaleTransport = connectionConfigCache?.isEmbeddedTailscaleTransport() == true
+
+                if embeddedTailscaleTransport {
+                    guard refreshID == latestRefreshID,
+                      refreshGeneration == connectionConfigurationGeneration,
+                          connectionConfigCache?.getConnectionMode() == connectionMode,
+                          connectionConfigCache?.getRemoteServerIp() == rawServerIp,
+                          connectionConfigCache?.isEmbeddedTailscaleTransport() == true else {
+                        return false
+                    }
+                    let endpointChanged = serverIp != remoteServerIp
+                    remoteEndpointPreservationDiagnostics = RemoteEndpointPreservationDiagnostics(
+                        retainedTunnelCheckPerformed: false,
+                        hasMatchingCachedTunnel: false,
+                        preserveEndpoint: serverIp != nil,
+                        reason: "embedded Tailscale uses a stable configured endpoint; readiness owns the single live probe"
+                    )
+                    guard lastConnectionMode != connectionMode || endpointChanged else {
+                        return false
+                    }
+                    remoteServerIp = serverIp
+                    isRemoteServerIpReachable = false
+                    connectionConfigCache?.setRemoteReachable(false)
+                    connectionConfigCache?.setTunnelIfaceIp(nil)
+                    connectionConfigCache?.setTunnelIfaceSubnetMask(nil)
+                    connectionConfigCache?.setTunnelPeerIp(nil)
+                    connectionConfigCache?.setTunnelPeerSubnetMask(nil)
+                    connectionConfigCache?.setTunnelPeerReachable(false)
+                    connectionConfigCache?.setOverrideTunnelPeerReachable(false)
+                    reportedPeerIp = nil
+                    debugLog("[minimuxer] [iface] embedded Tailscale endpoint retained without a speculative TCP probe")
+                    return true
+                }
+
                 let canRetainExistingTunnel = CellularHandoffPolicy.canRetainExistingTunnel(
                     isEmbeddedTailscaleTransport: embeddedTailscaleTransport,
                     connectionMode: connectionMode,
@@ -234,6 +339,13 @@ actor DeviceConnectionManager {
                 // Probe the TCP endpoint, then inspect an existing tunnel before
                 // service-port discovery can mutate the gateway generation.
                 var reachable = await tcpProbe(serverIp, resolveServicePort: false)
+                guard refreshID == latestRefreshID,
+                      refreshGeneration == connectionConfigurationGeneration,
+                      connectionConfigCache?.getConnectionMode() == connectionMode,
+                      connectionConfigCache?.getRemoteServerIp() == rawServerIp,
+                      connectionConfigCache?.isEmbeddedTailscaleTransport() != true else {
+                    return false
+                }
                 var retainedTunnelCheckPerformed = false
                 var hasMatchingCachedTunnel = false
                 if CellularHandoffPolicy.shouldCheckRetainedTunnelBeforePortResolution(
@@ -248,6 +360,13 @@ actor DeviceConnectionManager {
                         remotePairingPort: gateway.servicePort
                     )
                 }
+                guard refreshID == latestRefreshID,
+                      refreshGeneration == connectionConfigurationGeneration,
+                      connectionConfigCache?.getConnectionMode() == connectionMode,
+                      connectionConfigCache?.getRemoteServerIp() == rawServerIp,
+                      connectionConfigCache?.isEmbeddedTailscaleTransport() != true else {
+                    return false
+                }
                 if !reachable,
                    CellularHandoffPolicy.shouldResolveServicePortAfterFailedProbe(
                        isCellularPath: isCellularPath,
@@ -257,6 +376,13 @@ actor DeviceConnectionManager {
                        hasMatchingCachedTunnel: hasMatchingCachedTunnel
                    ) {
                     reachable = await retryTCPProbeAfterServicePortResolution(serverIp)
+                    guard refreshID == latestRefreshID,
+                      refreshGeneration == connectionConfigurationGeneration,
+                          connectionConfigCache?.getConnectionMode() == connectionMode,
+                          connectionConfigCache?.getRemoteServerIp() == rawServerIp,
+                          connectionConfigCache?.isEmbeddedTailscaleTransport() != true else {
+                        return false
+                    }
                 }
 
                 let endpointUnchanged = serverIp != nil && serverIp == remoteServerIp

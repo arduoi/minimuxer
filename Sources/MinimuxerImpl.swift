@@ -21,6 +21,8 @@ final internal class MinimuxerImpl: MinimuxerAPI {
     public var statusPublisher: AnyPublisher<Result<Bool, MinimuxerError>, Never> {
         statusSubject.eraseToAnyPublisher()
     }
+    private let networkReadinessTaskLock = NSLock()
+    private var networkReadinessTask: Task<Void, Never>?
 
     let deviceProvider: DeviceProvider
     var gateway: any DeviceGatewayAPI {
@@ -61,16 +63,39 @@ final internal class MinimuxerImpl: MinimuxerAPI {
         self.heartbeat = heartbeat
 
         self.network.onNetworkChanged = { [weak self] in
-            guard let self = self else { return }
+            self?.scheduleNetworkReadinessCheck()
+        }
+    }
+
+    private func scheduleNetworkReadinessCheck() {
+        let task = Task { [weak self] in
+            guard let self else { return }
+            if await self.connectionManager.isEmbeddedTailscaleTransportEnabled() {
+                await self.connectionManager.markEmbeddedTransportNeedsValidation()
+            }
+            guard !Task.isCancelled else { return }
             let readyResult = await self.isReady()
+            guard !Task.isCancelled else { return }
             debugLog("[minimuxer] [net] publishing status update to subscribers")
             self.statusSubject.send(readyResult)
+        }
+        networkReadinessTaskLock.withLock {
+            networkReadinessTask?.cancel()
+            networkReadinessTask = task
+        }
+    }
+
+    private func cancelNetworkReadinessCheck() {
+        networkReadinessTaskLock.withLock {
+            networkReadinessTask?.cancel()
+            networkReadinessTask = nil
         }
     }
 
     private actor State {
         var status: MinimuxerStatus = .stopped
         var mountTask: Task<Bool, Error>? = nil
+        var mountGeneration: UInt64 = 0
         var lastDocsPath: String? = nil
         var preferredProtocol: PairingProtocol? = nil
         
@@ -79,6 +104,21 @@ final internal class MinimuxerImpl: MinimuxerAPI {
         }
     }
     private let state = State()
+    private let lifecycleGate = AsyncLifecycleGate()
+
+    private func withLifecycleLock<T>(
+        _ operation: () async throws(MinimuxerError) -> T
+    ) async throws(MinimuxerError) -> T {
+        await lifecycleGate.acquire()
+        do {
+            let result = try await operation()
+            await lifecycleGate.release()
+            return result
+        } catch {
+            await lifecycleGate.release()
+            throw error
+        }
+    }
     
     var pairingFileType: PairingProtocol { self.gateway.pairingFileType }
     
@@ -103,6 +143,18 @@ final internal class MinimuxerImpl: MinimuxerAPI {
     }
     
     func isReady(withNetworkCheck: Bool, withDDIMountCheck: Bool) async -> Result<Bool, MinimuxerError> {
+        await isReady(
+            withNetworkCheck: withNetworkCheck,
+            withDDIMountCheck: withDDIMountCheck,
+            retainedTunnelAlreadyValidated: false
+        )
+    }
+
+    func isReady(
+        withNetworkCheck: Bool,
+        withDDIMountCheck: Bool,
+        retainedTunnelAlreadyValidated: Bool
+    ) async -> Result<Bool, MinimuxerError> {
         if !isPairingFileLoaded {
             debugLog("[minimuxer] minimuxer not ready: pairing file not loaded")
             return .failure(.pairingNotLoaded("No valid pairing file has been loaded"))
@@ -118,6 +170,17 @@ final internal class MinimuxerImpl: MinimuxerAPI {
         // Tailscale Remote Pairing transport. Other modes retain the Wi-Fi gate.
         let connectionMode = await getConnectionMode()
         let embeddedTailscaleTransport = await self.connectionManager.isEmbeddedTailscaleTransportEnabled()
+        var retainedTunnelWasValidated = retainedTunnelAlreadyValidated
+        if embeddedTailscaleTransport && !retainedTunnelWasValidated {
+            do {
+                retainedTunnelWasValidated = try await self.connectionManager.prepareForEmbeddedTransportReadiness()
+            } catch {
+                return .failure(.notReachable("Embedded Tailscale readiness failed: \(error.localizedDescription)"))
+            }
+        }
+        guard !Task.isCancelled else {
+            return .failure(.notStarted("Readiness check was cancelled during transport teardown"))
+        }
         let isCellularPath = self.network.isCellularSatisfied
         let canUseCellularTransport = CellularHandoffPolicy.canProbeRetainedTunnel(
             isCellularPath: isCellularPath,
@@ -125,7 +188,7 @@ final internal class MinimuxerImpl: MinimuxerAPI {
             connectionMode: connectionMode,
             pairingType: self.gateway.pairingFileType
         )
-        if withNetworkCheck && !self.network.isWifiSatisfied && !canUseCellularTransport {
+        if withNetworkCheck && !self.network.isWifiSatisfied && !canUseCellularTransport && !embeddedTailscaleTransport {
             var hasMatchingCachedTunnel = false
             if CellularHandoffPolicy.canRetainExistingTunnel(
                 isEmbeddedTailscaleTransport: embeddedTailscaleTransport,
@@ -193,30 +256,106 @@ final internal class MinimuxerImpl: MinimuxerAPI {
             }
         }
         
-        let peerReachable = testDeviceConnection(ifaddr: deviceIp)
+        guard !Task.isCancelled else {
+            return .failure(.notStarted("Readiness check was cancelled during transport teardown"))
+        }
+
         var retainedTunnelVerified = false
-        var retainedTunnelProbeAttempted = false
         var hasMatchingCachedTunnel = false
-        if CellularHandoffPolicy.shouldCheckRetainedTunnelBeforePortResolution(
-            tcpProbeSucceeded: peerReachable,
-            isEmbeddedTailscaleTransport: embeddedTailscaleTransport,
-            connectionMode: connectionMode,
-            pairingType: pairingType
-        ) {
+        if retainedTunnelWasValidated,
+           CellularHandoffPolicy.canRetainExistingTunnel(
+               isEmbeddedTailscaleTransport: embeddedTailscaleTransport,
+               connectionMode: connectionMode,
+               pairingType: pairingType
+           ) {
+            hasMatchingCachedTunnel = await self.gateway.hasRetainedRPPairingTunnel(
+                endpointIP: deviceIp,
+                remotePairingPort: self.gateway.servicePort
+            )
+            retainedTunnelVerified = hasMatchingCachedTunnel
+        }
+        guard !Task.isCancelled else {
+            return .failure(.notStarted("Readiness check was cancelled during transport teardown"))
+        }
+
+        var localTransportRecovered = false
+        var peerReachable: Bool
+        if retainedTunnelVerified {
+            // Foreground recovery has already performed a fresh RSD request
+            // over this exact retained adapter. Avoid a redundant endpoint TCP
+            // probe, which may be refused during a valid cellular handoff.
+            peerReachable = false
+        } else {
+            let endpointProbe = self.gateway.probeDeviceConnection(
+                ip: deviceIp,
+                port: self.gateway.servicePort,
+                timeoutMs: self.deviceProbeTimeout
+            )
+            peerReachable = endpointProbe.isReachable
+            if !peerReachable {
+                debugLog("[minimuxer] endpoint probe result: \(endpointProbe)")
+            }
+
+            if embeddedTailscaleTransport,
+               CellularHandoffPolicy.shouldValidateEmbeddedTransportAfterProbe(endpointProbe) {
+                await self.connectionManager.markEmbeddedTransportNeedsValidation()
+                do {
+                    retainedTunnelWasValidated = try await self.connectionManager.prepareForEmbeddedTransportReadiness()
+                } catch {
+                    return .failure(.notReachable("Embedded Tailscale recovery after a proxy failure failed: \(error.localizedDescription)"))
+                }
+                guard !Task.isCancelled else {
+                    return .failure(.notStarted("Readiness check was cancelled during transport teardown"))
+                }
+                if retainedTunnelWasValidated {
+                    hasMatchingCachedTunnel = await self.gateway.hasRetainedRPPairingTunnel(
+                        endpointIP: deviceIp,
+                        remotePairingPort: self.gateway.servicePort
+                    )
+                    guard hasMatchingCachedTunnel else {
+                        return .failure(.notReachable("The retained Remote Pairing tunnel changed during transport validation"))
+                    }
+                    retainedTunnelVerified = true
+                } else {
+                    // The local route has just been independently validated or
+                    // rebuilt. Let the following live identity request verify
+                    // endpoint reachability rather than probing the same route twice.
+                    localTransportRecovered = true
+                }
+            }
+        }
+
+        if !hasMatchingCachedTunnel,
+           CellularHandoffPolicy.shouldCheckRetainedTunnelBeforePortResolution(
+               tcpProbeSucceeded: peerReachable,
+               isEmbeddedTailscaleTransport: embeddedTailscaleTransport,
+               connectionMode: connectionMode,
+               pairingType: pairingType
+           ) {
             hasMatchingCachedTunnel = await self.gateway.hasRetainedRPPairingTunnel(
                 endpointIP: deviceIp,
                 remotePairingPort: self.gateway.servicePort
             )
         }
-        let preflightAction = CellularHandoffPolicy.readinessPreflightAction(
-            peerReachable: peerReachable,
-            isCellularPath: isCellularPath,
-            isEmbeddedTailscaleTransport: embeddedTailscaleTransport,
-            connectionMode: connectionMode,
-            pairingType: pairingType,
-            hasMatchingCachedTunnel: hasMatchingCachedTunnel
-        )
-        if preflightAction != .proceed {
+        guard !Task.isCancelled else {
+            return .failure(.notStarted("Readiness check was cancelled during transport teardown"))
+        }
+        let preflightAction: ReadinessPreflightAction
+        if localTransportRecovered && !hasMatchingCachedTunnel {
+            // No cached session survived the local transport reset. Let the
+            // normal live identity request establish or reject the endpoint.
+            preflightAction = .proceed
+        } else {
+            preflightAction = CellularHandoffPolicy.readinessPreflightAction(
+                peerReachable: peerReachable,
+                isCellularPath: isCellularPath,
+                isEmbeddedTailscaleTransport: embeddedTailscaleTransport,
+                connectionMode: connectionMode,
+                pairingType: pairingType,
+                hasMatchingCachedTunnel: hasMatchingCachedTunnel
+            )
+        }
+        if preflightAction != .proceed && !retainedTunnelVerified {
             let canProbeRetainedTunnel = CellularHandoffPolicy.canProbeRetainedTunnel(
                 isCellularPath: isCellularPath,
                 isEmbeddedTailscaleTransport: embeddedTailscaleTransport,
@@ -236,20 +375,30 @@ final internal class MinimuxerImpl: MinimuxerAPI {
                 }
             }
 
-            retainedTunnelProbeAttempted = true
+            guard !Task.isCancelled else {
+                return .failure(.notStarted("Readiness check was cancelled during transport teardown"))
+            }
             let probeResult = await self.gateway.probeRetainedRPPairingTunnel(
                 endpointIP: deviceIp,
                 remotePairingPort: self.gateway.servicePort
             )
+            guard !Task.isCancelled else {
+                return .failure(.notStarted("Readiness check was cancelled during transport teardown"))
+            }
             switch CellularHandoffPolicy.action(probeResult) {
             case .reuse:
                 // This is a fresh GetValue request over the existing adapter;
                 // do not call fetchUDID(), whose normal path may reconnect.
                 retainedTunnelVerified = true
+            case .preserve:
+                // A timeout or ordinary transport error is not proof that the
+                // retained adapter is dead. Keep it and retry only on a later
+                // user request or real network-path event.
+                return .failure(.notReachable("The retained Remote Pairing tunnel did not respond; it was kept intact for a later retry."))
             case .recover:
-                // The exact cached tunnel failed its live RSD request and its
-                // handles were released on the FFI queue. Try ordinary recovery.
-                debugLog("[minimuxer] retained CDTunnel failed its live RSD probe; attempting normal verified recovery")
+                // The exact cached tunnel failed a typed, definitive RSD probe
+                // and its handles were released on the FFI queue. Try ordinary recovery.
+                debugLog("[minimuxer] retained CDTunnel is definitively stale; attempting normal verified recovery")
             case .reject:
                 // Absence or an identity mismatch is not permission to report
                 // readiness; a cellular cold start still fails here.
@@ -259,29 +408,22 @@ final internal class MinimuxerImpl: MinimuxerAPI {
         }
 
         if !retainedTunnelVerified {
+            guard !Task.isCancelled else {
+                return .failure(.notStarted("Readiness check was cancelled during transport teardown"))
+            }
             do {
                 _ = try await fetchUDID()
             } catch {
                 return .failure(error)
             }
         }
-
-        if CellularHandoffPolicy.shouldVerifyRetainedTunnelAfterRecovery(
-            canUseCellularTransport: canUseCellularTransport,
-            retainedProbeAttempted: retainedTunnelProbeAttempted,
-            retainedTunnelVerified: retainedTunnelVerified
-        ) {
-            let recoveredProbe = await self.gateway.probeRetainedRPPairingTunnel(
-                endpointIP: deviceIp,
-                remotePairingPort: self.gateway.servicePort
-            )
-            guard CellularHandoffPolicy.action(recoveredProbe) == .reuse else {
-                debugLog("[minimuxer] recovered connection did not retain a live CDTunnel")
-                return .failure(.notReachable("No live retained Remote Pairing session is available for readiness"))
-            }
-            retainedTunnelVerified = true
+        guard !Task.isCancelled else {
+            return .failure(.notStarted("Readiness check was cancelled during transport teardown"))
         }
 
+        if embeddedTailscaleTransport {
+            await self.connectionManager.recordRemoteEndpointReachable()
+        }
         verboseLog("minimuxer status (.\(activeProtocol)): device identity verified via \(retainedTunnelVerified ? "retained CDTunnel RSD" : "live gateway request") started=\(self.proxyServer.isListening)")
 
         if self.gateway.requiresUsbmuxd && !self.proxyServer.isListening {
@@ -289,8 +431,14 @@ final internal class MinimuxerImpl: MinimuxerAPI {
         }
 
         if withDDIMountCheck {
+            guard !Task.isCancelled else {
+                return .failure(.notStarted("Readiness check was cancelled during transport teardown"))
+            }
             do {
                 let isMounted = try await isDDIMounted()
+                guard !Task.isCancelled else {
+                    return .failure(.notStarted("Readiness check was cancelled during transport teardown"))
+                }
                 verboseLog("minimuxer status (.\(activeProtocol)): dmg=\(isMounted) started=\(self.proxyServer.isListening)")
                 return .success(isMounted)
             } catch {
@@ -367,6 +515,16 @@ final internal class MinimuxerImpl: MinimuxerAPI {
     
     
     func start(pairingFile: String, mountPath: String, preferred: PairingProtocol?) async throws(MinimuxerError) {
+        try await withLifecycleLock {
+            try await self.startUnlocked(pairingFile: pairingFile, mountPath: mountPath, preferred: preferred)
+        }
+    }
+
+    private func startUnlocked(
+        pairingFile: String,
+        mountPath: String,
+        preferred: PairingProtocol?
+    ) async throws(MinimuxerError) {
         let connectionMode = await getConnectionMode()
         if DeviceConnectionMode.notConfigured == connectionMode {
             throw connectionNotConfiguredError()
@@ -395,6 +553,7 @@ final internal class MinimuxerImpl: MinimuxerAPI {
                 $0.status = .started
             }
         } catch {
+            self.cancelNetworkReadinessCheck()
             await self.network.stop()
             await self.heartbeat.stop()
             if self.gateway.requiresUsbmuxd {
@@ -407,17 +566,32 @@ final internal class MinimuxerImpl: MinimuxerAPI {
     }
 
     func stop() async throws(MinimuxerError) {
+        let mountTask = await state.with { state -> Task<Bool, Error>? in
+            state.mountGeneration &+= 1
+            let task = state.mountTask
+            task?.cancel()
+            return task
+        }
+        _ = await mountTask?.result
+        try await withLifecycleLock {
+            try await self.stopUnlocked()
+        }
+    }
+
+    private func stopUnlocked() async throws(MinimuxerError) {
         // actor serialization scope
         let oldTask = await state.with { state -> Task<Bool, Error>? in
             state.status = .inprogress  // mark inprogress
+            state.mountGeneration &+= 1
             let task = state.mountTask
             task?.cancel()              // cancel the task
             state.mountTask = nil
             return task
         }
         _ = await oldTask?.result       // await cancelled mount task completion
-        // Stop path callbacks before tearing down the gateway so no later
-        // observer event can launch a probe against closing FFI handles.
+        // Cancel path-driven readiness before stopping the observer; an in-flight
+        // RSD probe is serialized by the gateway dispatcher ahead of teardown.
+        cancelNetworkReadinessCheck()
         await self.network.stop()
         await self.heartbeat.stop()
         if self.gateway.requiresUsbmuxd {
@@ -437,34 +611,54 @@ final internal class MinimuxerImpl: MinimuxerAPI {
         }
     }
     
-    private func restartWith(pairingFile: String, op: String) async throws(MinimuxerError) {
+    private func restartWithUnlocked(pairingFile: String, op: String) async throws(MinimuxerError) {
         let (mountPath, preferred) = await state.with { ($0.lastDocsPath, $0.preferredProtocol) }
         guard let mountPath else {
             let activeProtocol = self.gateway.pairingFileType
             throw MinimuxerError.mount(protocol: activeProtocol, reason: "start() should be invoked before requesting \(op). cause: lastDocsPath is nil")
         }
-        try await stop()
-        try await start(pairingFile: pairingFile, mountPath: mountPath, preferred: preferred)
+        try await stopUnlocked()
+        try await startUnlocked(pairingFile: pairingFile, mountPath: mountPath, preferred: preferred)
     }
 
     func restart() async throws(MinimuxerError) {
-        verboseLog("[minimuxer] Restarting services...")
-        let activeProtocol = self.gateway.pairingFileType
-        guard let pairingData = self.gateway.pairingFileData,
-              let pairingFile = String(data: pairingData, encoding: .utf8) else
-        {
-            debugLog("[minimuxer] restart: no existing pairing file — cannot restart")
-            throw MinimuxerError.invalidPairing(protocol: activeProtocol, reason: "No existing pairing file found in gateway during restart")
+        try await withLifecycleLock {
+            verboseLog("[minimuxer] Restarting services...")
+            let activeProtocol = self.gateway.pairingFileType
+            guard let pairingData = self.gateway.pairingFileData,
+                  let pairingFile = String(data: pairingData, encoding: .utf8) else
+            {
+                debugLog("[minimuxer] restart: no existing pairing file — cannot restart")
+                throw MinimuxerError.invalidPairing(protocol: activeProtocol, reason: "No existing pairing file found in gateway during restart")
+            }
+            try await restartWithUnlocked(pairingFile: pairingFile, op: "restart")
+            await self.network.refreshEndpoint()
         }
-        try await restartWith(pairingFile: pairingFile, op: "restart")
-        await self.network.refreshEndpoint()
     }
 
     func reinitializePairingData(pairingFile: String) async throws(MinimuxerError) {
-        verboseLog("[minimuxer] Reinitializing with new pairing file...")
-        try await restartWith(pairingFile: pairingFile, op: "reinitializePairingData")
+        try await withLifecycleLock {
+            verboseLog("[minimuxer] Reinitializing with new pairing file...")
+            try await restartWithUnlocked(pairingFile: pairingFile, op: "reinitializePairingData")
+        }
     }
-  
+
+    func probeRetainedRPPairingTunnel() async -> RetainedRPPairingTunnelProbeResult {
+        let connectionMode = await getConnectionMode()
+        let embeddedTailscaleTransport = await self.connectionManager.isEmbeddedTailscaleTransportEnabled()
+        guard CellularHandoffPolicy.canRetainExistingTunnel(
+            isEmbeddedTailscaleTransport: embeddedTailscaleTransport,
+            connectionMode: connectionMode,
+            pairingType: self.gateway.pairingFileType
+        ), let endpointIP = try? await self.endpoint.ip() else {
+            return .notAvailable
+        }
+        return await self.gateway.probeRetainedRPPairingTunnel(
+            endpointIP: endpointIP,
+            remotePairingPort: self.gateway.servicePort
+        )
+    }
+
     func testDeviceConnection(ifaddr: String, timeout: Int) -> Bool {
         return self.gateway.testDeviceConnection(ip: ifaddr, port: self.gateway.servicePort, timeoutMs: timeout)
     }
@@ -487,20 +681,26 @@ final internal class MinimuxerImpl: MinimuxerAPI {
     @discardableResult
     func mountDDI(docsPath: String) async throws(MinimuxerError) -> Bool {
         try await runWithChecks("while mounting DDI", catchAll: { .mount(protocol: self.activeProtocol, reason: $0) }) {
-            let oldTask = await self.state.with { state -> Task<Bool, Error>? in
+            let (generation, oldTask) = await self.state.with { state -> (UInt64, Task<Bool, Error>?) in
                 state.lastDocsPath = docsPath
+                state.mountGeneration &+= 1
+                let generation = state.mountGeneration
                 let task = state.mountTask
                 task?.cancel()
                 state.mountTask = nil
-                return task
+                return (generation, task)
             }
             _ = await oldTask?.result
             let mounter = self.mounter
-            let task = Task.detached(priority: .medium) {
-                try await mounter.mount(docsPath: docsPath)
-            }
-            await self.state.with {
-                $0.mountTask = task
+            guard let task = await self.state.with({ state -> Task<Bool, Error>? in
+                guard state.mountGeneration == generation, state.status == .started else { return nil }
+                let task = Task.detached(priority: .medium) {
+                    try await mounter.mount(docsPath: docsPath)
+                }
+                state.mountTask = task
+                return task
+            }) else {
+                throw MinimuxerError.notStarted("Developer disk image mount was superseded or Minimuxer stopped")
             }
             return try await task.value
         }

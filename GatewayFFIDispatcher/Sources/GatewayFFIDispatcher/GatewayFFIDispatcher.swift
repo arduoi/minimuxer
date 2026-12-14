@@ -56,42 +56,6 @@ public struct GatewayTunnelIdentity: Equatable, Sendable {
     }
 }
 
-/// A retained RSD request may time out while the network path is changing.
-/// Give only the same tunnel/configuration one additional bounded probe.
-public enum RetainedRSDProbeRetryPolicy {
-    public static let pathSettleDelayNanoseconds: UInt64 = 6_000_000_000
-
-    public static func isDefinitivelyClosedAdapter(message: String) -> Bool {
-        message.localizedCaseInsensitiveContains("adapter closed")
-    }
-
-    public static func isTransientTransportError(code: Int32, message: String) -> Bool {
-        guard !isDefinitivelyClosedAdapter(message: message) else { return false }
-        return code == 1 || code == 109 // IdeviceError.Socket / IdeviceError.Timeout
-    }
-}
-
-public struct RetainedTunnelProbeRetryBudget: Equatable, Sendable {
-    public let sessionID: UInt64
-    public let identity: GatewayTunnelIdentity
-    private var retryConsumed = false
-
-    public init(sessionID: UInt64, identity: GatewayTunnelIdentity) {
-        self.sessionID = sessionID
-        self.identity = identity
-    }
-
-    public mutating func consumeRetry(sessionID: UInt64, identity: GatewayTunnelIdentity) -> Bool {
-        guard !retryConsumed,
-              self.sessionID == sessionID,
-              self.identity == identity else {
-            return false
-        }
-        retryConsumed = true
-        return true
-    }
-}
-
 private enum GatewayFFIDispatcherError: Error, Sendable {
     case reentrantOperation
 }
