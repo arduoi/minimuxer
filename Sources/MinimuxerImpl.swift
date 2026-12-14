@@ -515,7 +515,7 @@ final internal class MinimuxerImpl: MinimuxerAPI {
     
     
     func start(pairingFile: String, mountPath: String, preferred: PairingProtocol?) async throws(MinimuxerError) {
-        try await withLifecycleLock {
+        try await withLifecycleLock { () async throws(MinimuxerError) -> Void in
             try await self.startUnlocked(pairingFile: pairingFile, mountPath: mountPath, preferred: preferred)
         }
     }
@@ -573,7 +573,7 @@ final internal class MinimuxerImpl: MinimuxerAPI {
             return task
         }
         _ = await mountTask?.result
-        try await withLifecycleLock {
+        try await withLifecycleLock { () async throws(MinimuxerError) -> Void in
             try await self.stopUnlocked()
         }
     }
@@ -622,7 +622,7 @@ final internal class MinimuxerImpl: MinimuxerAPI {
     }
 
     func restart() async throws(MinimuxerError) {
-        try await withLifecycleLock {
+        try await withLifecycleLock { () async throws(MinimuxerError) -> Void in
             verboseLog("[minimuxer] Restarting services...")
             let activeProtocol = self.gateway.pairingFileType
             guard let pairingData = self.gateway.pairingFileData,
@@ -637,7 +637,7 @@ final internal class MinimuxerImpl: MinimuxerAPI {
     }
 
     func reinitializePairingData(pairingFile: String) async throws(MinimuxerError) {
-        try await withLifecycleLock {
+        try await withLifecycleLock { () async throws(MinimuxerError) -> Void in
             verboseLog("[minimuxer] Reinitializing with new pairing file...")
             try await restartWithUnlocked(pairingFile: pairingFile, op: "reinitializePairingData")
         }
